@@ -89,6 +89,7 @@
 - [`db/erd.md`](../db/erd.md)
 - [`db/schema/001_core_schema.sql`](../db/schema/001_core_schema.sql)
 - [`db/schema/008_mvp3_ords_queue.sql`](../db/schema/008_mvp3_ords_queue.sql)
+- [`db/schema/009_google_auth.sql`](../db/schema/009_google_auth.sql)
 - Keskse järjekorra API: `/home/ubuntu/projektid/jenkins/docs/api.md`
 
 ### Rakenduse ja juurutuse allikad

@@ -20,6 +20,7 @@ class FakeRepository:
             "activity_type": "DIARIZING",
         }
         self.missing = False
+        self.deleted_before_start = False
         self.bound = []
         self.started = []
         self.completed = []
@@ -33,6 +34,8 @@ class FakeRepository:
         self.bound.append((operation_id, ords_job_id))
 
     def mark_started(self, operation_id, activity_id):
+        if self.deleted_before_start:
+            raise KeyError(operation_id)
         self.started.append((operation_id, activity_id))
 
     def mark_completed(self, *values):
@@ -96,6 +99,30 @@ def test_claimed_job_runs_only_through_ords_and_completes() -> None:
     ]
 
 
+def test_asr_job_is_dispatched_as_its_own_operation() -> None:
+    repository = FakeRepository()
+    repository.context["operation_type"] = "asr"
+    repository.context["process_id"] = 11
+    repository.context["activity_id"] = 98
+    ords = FakeOrds()
+    executed = []
+    worker = Worker(
+        repository,
+        ords,
+        pipeline_runner=lambda context: executed.append((context["operation_type"], context["process_id"])),
+        boot_id="boot",
+    )
+    asr_job = job()
+    asr_job["job_type_code"] = "asr"
+    asr_job["parameters"] = {"process_id": 11}
+
+    worker.execute(asr_job)
+
+    assert repository.started == [(45, 98)]
+    assert repository.completed == [(45, "SUCCEEDED")]
+    assert executed == [("asr", 11)]
+
+
 def test_missing_local_operation_interrupts_claim_without_running() -> None:
     repository = FakeRepository()
     repository.missing = True
@@ -110,6 +137,33 @@ def test_missing_local_operation_interrupts_claim_without_running() -> None:
     worker.execute(job())
 
     assert repository.started == []
+    assert ords.completed == [
+        (
+            321,
+            {
+                "outcome": "INTERRUPTED",
+                "exit_code": 0,
+                "end_reason": "APPLICATION_OPERATION_NOT_FOUND",
+            },
+        )
+    ]
+
+
+def test_deleted_after_claim_interrupts_before_starting_pipeline() -> None:
+    repository = FakeRepository()
+    repository.deleted_before_start = True
+    ords = FakeOrds()
+    worker = Worker(
+        repository,
+        ords,
+        pipeline_runner=lambda _: (_ for _ in ()).throw(AssertionError("must not run")),
+        boot_id="boot",
+    )
+
+    worker.execute(job())
+
+    assert repository.started == []
+    assert ords.started == []
     assert ords.completed == [
         (
             321,

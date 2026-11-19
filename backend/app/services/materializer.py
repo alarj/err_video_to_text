@@ -241,5 +241,6 @@ def _artifact_type(path: Path) -> str:
         "resolver.json": "RESOLVER_JSON",
         "run_metadata.json": "RUN_METADATA_JSON",
         "speaker_review.json": "AUTOMATIC_SPEAKER_REVIEW_JSON",
+        "asr_transcript.json": "AUTOMATIC_ASR_JSON",
     }
     return names.get(path.name, "AUTOMATIC_TRANSCRIPT_MARKDOWN" if path.name.endswith("-transcript.md") else "FILE")

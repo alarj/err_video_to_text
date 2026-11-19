@@ -402,3 +402,12 @@ dialog[open] { pointer-events: auto; }
   .speaker-mapping-fields { grid-column: 2; grid-row: 1; }
   .speaker-samples { grid-column: 2; grid-row: 2; max-width: 680px; }
 }
+.login-view { min-height: 100dvh; display: grid; place-items: center; padding: 24px; }
+.login-view.hidden { display: none; }
+.login-card { width: min(100%, 460px); }
+.site-user-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.site-user-row > div { display: flex; align-items: center; gap: 10px; }
+.danger-button { background: #a12d2d; border-color: #a12d2d; color: #fff; }
+.delete-job-confirm { width: min(100% - 32px, 520px); border: 0; border-radius: 18px; padding: 26px; }
+.delete-job-confirm::backdrop { background: rgba(18, 29, 39, .64); }
+.delete-job-confirm-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 24px; }

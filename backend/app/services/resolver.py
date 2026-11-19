@@ -26,16 +26,19 @@ def resolve(url: str) -> dict[str, object]:
     for item in items:
         payload = asdict(item)
         assets: list[dict[str, str]] = []
+        vtt_url: str | None = None
         if item.canonical_url:
             canonical = item.canonical_url.lower()
             asset_type = "MANIFEST" if canonical.endswith((".m3u8", ".mpd")) else "VIDEO"
             assets.append({"asset_type": asset_type, "url": item.canonical_url})
         if item.vod_id and item.vod_id in article_versions:
-            assets.append({
-                "asset_type": "VTT",
-                "url": article_vtt_url_for(item, article_versions, article_vtt_urls),
-            })
+            vtt_url = article_vtt_url_for(item, article_versions, article_vtt_urls)
+            if vtt_url:
+                assets.append({"asset_type": "VTT", "url": vtt_url})
         payload["assets"] = assets
+        payload["transcription_mode"] = (
+            "ASR" if url_type == UrlType.ERR_ARTICLE and not vtt_url else "VTT"
+        )
         media_payloads.append(payload)
     return {
         "source_url": url,

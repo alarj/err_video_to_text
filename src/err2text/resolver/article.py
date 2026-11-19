@@ -36,7 +36,7 @@ def resolve_err_article_sources(url: str) -> tuple[list[MediaItem], dict[str, st
     # ERR news pages often defer player markup to these fragment endpoints.
     # Fetch only same-site relative fragments extracted from the source page.
     blocks = list(dict.fromkeys(_VIDEO_BLOCK.findall(page)))
-    etvsaated: list[tuple[str, str, str]] = []
+    etvsaated: dict[tuple[str, str], str | None] = {}
     for block in blocks:
         try:
             block_path = quote(html.unescape(block), safe="/?&=%")
@@ -44,11 +44,11 @@ def resolve_err_article_sources(url: str) -> tuple[list[MediaItem], dict[str, st
             page += "\n" + block_page
             normalized_block = block_page.replace("\\/", "/")
             subtitle_match = _DIRECT_VTT.search(normalized_block)
-            if subtitle_match:
-                for vod_id, version in _ETVSAATED.findall(normalized_block):
-                    candidate = (vod_id.lower(), version, subtitle_match.group(0))
-                    if candidate not in etvsaated:
-                        etvsaated.append(candidate)
+            subtitle_url = subtitle_match.group(0) if subtitle_match else None
+            for vod_id, version in _ETVSAATED.findall(normalized_block):
+                key = (vod_id.lower(), version)
+                if key not in etvsaated or subtitle_url:
+                    etvsaated[key] = subtitle_url
         except PipelineError:
             # Keep looking in other media blocks; a failed non-selected block
             # must not hide a valid one.
@@ -77,9 +77,13 @@ def resolve_err_article_sources(url: str) -> tuple[list[MediaItem], dict[str, st
         return items, vod_versions, {}
     items = [MediaItem(index=index, title=title, vod_id=vod_id, media_type="video",
                        canonical_url=f"https://vod.err.ee/dash/etvsaated/{vod_id}/{version}/v/manifest.mpd")
-             for index, (vod_id, version, _) in enumerate(etvsaated, start=1)]
-    vod_versions = {vod_id: version for vod_id, version, _ in etvsaated}
-    vtt_urls = {vod_id: vtt_url for vod_id, _, vtt_url in etvsaated}
+             for index, (vod_id, version) in enumerate(etvsaated, start=1)]
+    vod_versions = {vod_id: version for vod_id, version in etvsaated}
+    vtt_urls = {
+        vod_id: vtt_url
+        for (vod_id, _), vtt_url in etvsaated.items()
+        if vtt_url
+    }
     return items, vod_versions, vtt_urls
 
 
@@ -102,6 +106,12 @@ def article_vtt_url_for(
     item: MediaItem,
     versions: dict[str, str],
     direct_vtt_urls: dict[str, str],
-) -> str:
+) -> str | None:
     vod_id = item.vod_id or ""
-    return direct_vtt_urls.get(vod_id) or vtt_url_for(item, versions[vod_id])
+    direct_url = direct_vtt_urls.get(vod_id)
+    if direct_url:
+        return direct_url
+    canonical_url = (item.canonical_url or "").lower()
+    if "/vod/" in canonical_url:
+        return vtt_url_for(item, versions[vod_id])
+    return None

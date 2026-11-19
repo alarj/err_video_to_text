@@ -29,6 +29,8 @@ services:
       args:
         UGLYERR_REF: ${UGLYERR_REF:?Set an audited UglyERR commit SHA in .env}
         YTDLP_VERSION: ${YTDLP_VERSION:?Set YTDLP_VERSION in .env}
+        FASTER_WHISPER_VERSION: ${FASTER_WHISPER_VERSION:?Set FASTER_WHISPER_VERSION in .env}
+        PYAV_VERSION: ${PYAV_VERSION:?Set PYAV_VERSION in .env}
     env_file: .env
     environment:
       ERR2TEXT_RUNTIME_ROOT: ${ERR2TEXT_CONTAINER_RUNTIME_ROOT:?Set ERR2TEXT_CONTAINER_RUNTIME_ROOT in .env}
@@ -55,6 +57,8 @@ services:
         # Set this in .env to an audited immutable UglyERR commit SHA.
         UGLYERR_REF: ${UGLYERR_REF:?Set an audited UglyERR commit SHA in .env}
         YTDLP_VERSION: ${YTDLP_VERSION:?Set YTDLP_VERSION in .env}
+        FASTER_WHISPER_VERSION: ${FASTER_WHISPER_VERSION:?Set FASTER_WHISPER_VERSION in .env}
+        PYAV_VERSION: ${PYAV_VERSION:?Set PYAV_VERSION in .env}
     env_file: .env
     environment:
       ERR2TEXT_RUNTIME_ROOT: ${ERR2TEXT_CONTAINER_RUNTIME_ROOT:?Set ERR2TEXT_CONTAINER_RUNTIME_ROOT in .env}

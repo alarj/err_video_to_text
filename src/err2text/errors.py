@@ -17,6 +17,7 @@ class ExitCode(IntEnum):
     INVALID_ARGUMENT = 28
     WHISPER_REVIEW_FAILED = 29
     ALIGNMENT_REVIEW_FAILED = 30
+    ASR_FAILED = 31
 
 
 @dataclass

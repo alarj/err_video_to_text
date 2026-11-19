@@ -5,26 +5,28 @@ const PROCESSING_STATUSES = new Set(["DOWNLOADING", "DIARIZING", "MATERIALIZING_
 const ORDS_PROCESSING_STATUSES = new Set(["QUEUED", "CLAIMED", "RUNNING", "UNKNOWN"]);
 
 const state = {
+  user: null,
+  csrfToken: null,
   resolved: null,
-  job: null,
   pollTimer: null,
   historyTimer: null,
   historyJobs: [],
   queueStatus: null,
   openHistoryArtifacts: new Set(),
   staleHistoryJobIds: new Set(),
-  staleJobStatus: false,
   translations: null,
   participantReview: null,
   participantPlayers: new Map(),
   review: null,
   transcriptViewer: null,
+  approvedAsrMedia: new Set(),
+  pendingAsrMediaIndex: null,
 };
 
 const $ = (selector) => document.querySelector(selector);
 
 async function loadTranslations() {
-  const response = await fetch("./assets/i18n/et.json?v=7");
+  const response = await fetch("./assets/i18n/et.json?v=9");
   if (!response.ok) throw new Error("Translations could not be loaded");
   state.translations = await response.json();
   document.querySelectorAll("[data-i18n]").forEach((element) => {
@@ -68,6 +70,8 @@ function setResolveLocked(locked) {
 
 function resetResolveFlow() {
   state.resolved = null;
+  state.approvedAsrMedia.clear();
+  state.pendingAsrMediaIndex = null;
   $("#sourceUrl").value = "";
   $("#metadataCard").classList.add("hidden");
   $("#mediaCard").classList.add("hidden");
@@ -78,18 +82,40 @@ function resetResolveFlow() {
   $("#sourceUrl").focus();
 }
 
+function redirectToLogin() {
+  stopPolling();
+  if (state.historyTimer) window.clearTimeout(state.historyTimer);
+  state.historyTimer = null;
+  state.user = null;
+  state.csrfToken = null;
+  $("#appShell").classList.add("hidden");
+  window.location.replace("/");
+}
+
 async function request(path, options = {}) {
   let response;
   try {
+    const method = String(options.method || "GET").toUpperCase();
+    const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+    if (!["GET", "HEAD", "OPTIONS"].includes(method) && state.csrfToken) {
+      headers["X-CSRF-Token"] = state.csrfToken;
+    }
     response = await fetch(`${API_BASE}${path}`, {
       ...options,
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      credentials: "same-origin",
+      headers,
     });
   } catch (_) {
     throw new Error(translate("errors.connection"));
   }
   let payload = null;
   try { payload = await response.json(); } catch (_) { /* empty response */ }
+  if (response.status === 401) {
+    redirectToLogin();
+    // Navigation replaces the document. Keep the caller suspended meanwhile,
+    // so its catch handler cannot paint an error over the login redirect.
+    return new Promise(() => {});
+  }
   if (!response.ok) {
     const detail = payload?.detail;
     const message = typeof detail === "string" ? detail : detail?.message || translate("errors.request");
@@ -98,6 +124,10 @@ async function request(path, options = {}) {
     throw error;
   }
   return payload;
+}
+
+function isAdmin() {
+  return state.user?.role === "ADMIN";
 }
 
 function formatLocalDate(value) {
@@ -154,11 +184,37 @@ function renderMediaChoices(items) {
       badge.textContent = asset.asset_type;
       assets.appendChild(badge);
     });
+    if (item.transcription_mode === "ASR") {
+      const badge = document.createElement("span");
+      badge.className = "asset-badge";
+      badge.textContent = translate("media.asr_required");
+      assets.appendChild(badge);
+    }
     body.append(title, meta, assets);
     label.append(radio, body);
     container.appendChild(label);
   });
   $("#mediaCard").classList.remove("hidden");
+}
+
+function requestAsrApproval(index) {
+  state.pendingAsrMediaIndex = index;
+  $("#missingVttConfirm").showModal();
+}
+
+function approveAsrMedia() {
+  if (state.pendingAsrMediaIndex !== null) {
+    state.approvedAsrMedia.add(state.pendingAsrMediaIndex);
+  }
+  state.pendingAsrMediaIndex = null;
+  $("#missingVttConfirm").close();
+  setMessage("#jobMessage", translate("missing_vtt.selected"));
+}
+
+function cancelAsrMedia() {
+  state.pendingAsrMediaIndex = null;
+  $("#missingVttConfirm").close();
+  resetResolveFlow();
 }
 
 function statusLabel(status) {
@@ -193,47 +249,6 @@ function runResultLabel(status) {
   return status ? (translate(`run.${status}`) || status) : "";
 }
 
-function renderJob(job) {
-  state.job = job;
-  state.staleJobStatus = false;
-  $("#jobCard").classList.remove("hidden");
-  $("#jobId").textContent = `#${job.id}`;
-  const status = $("#jobStatus");
-  renderStatusBadge(status, job);
-  status.classList.toggle("is-stale", state.staleJobStatus);
-  $("#jobSubmitted").textContent = formatLocalDate(job.submitted_at);
-  $("#jobUpdated").textContent = formatLocalDate(job.resolved_at);
-  const error = $("#jobError");
-  error.textContent = job.error_message || "";
-  error.classList.toggle("hidden", !job.error_message);
-  $("#jobProgressNote").textContent = STOP_POLL_STATUSES.has(job.status)
-    ? statusLabel(displayStatus(job))
-    : translate("job.polling");
-}
-
-function renderEvents(events) {
-  const container = $("#eventList");
-  container.replaceChildren();
-  events.forEach((event) => {
-    const row = document.createElement("p");
-    row.className = "event";
-    const head = document.createElement("div");
-    head.className = "event-head";
-    const type = document.createElement("span");
-    type.className = "event-type";
-    type.textContent = event.event_type;
-    const time = document.createElement("span");
-    time.className = "event-time";
-    time.textContent = formatLocalDate(event.event_at);
-    head.append(type, time);
-    const detail = document.createElement("div");
-    detail.className = "event-detail";
-    detail.textContent = event.detail;
-    row.append(head, detail);
-    container.appendChild(row);
-  });
-}
-
 function destroyParticipantPlayers() {
   for (const player of state.participantPlayers.values()) {
     player.destroy?.();
@@ -241,15 +256,33 @@ function destroyParticipantPlayers() {
   state.participantPlayers.clear();
 }
 
+function suppressVideoSubtitles(video) {
+  const disableTracks = () => {
+    for (const track of video.textTracks || []) track.mode = "disabled";
+  };
+  disableTracks();
+  video.addEventListener("loadedmetadata", disableTracks);
+  video.textTracks?.addEventListener?.("addtrack", disableTracks);
+  return () => {
+    video.removeEventListener("loadedmetadata", disableTracks);
+    video.textTracks?.removeEventListener?.("addtrack", disableTracks);
+  };
+}
+
 function participantVideo(video, message, url) {
+  const stopSuppressingSubtitles = suppressVideoSubtitles(video);
   if (window.Hls?.isSupported()) {
-    const hls = new window.Hls({ enableWorker: true });
+    const hls = new window.Hls({ enableWorker: true, renderTextTracksNatively: false });
     hls.loadSource(url);
     hls.attachMedia(video);
+    hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+      hls.subtitleDisplay = false;
+      hls.subtitleTrack = -1;
+    });
     hls.on(window.Hls.Events.ERROR, (_event, data) => {
       if (data?.fatal) message.textContent = translate("participants.player_error");
     });
-    return { destroy: () => { hls.destroy(); video.pause(); } };
+    return { destroy: () => { stopSuppressingSubtitles(); hls.destroy(); video.pause(); } };
   }
   if (video.canPlayType("application/vnd.apple.mpegurl")) {
     video.src = url;
@@ -257,6 +290,7 @@ function participantVideo(video, message, url) {
     video.addEventListener("error", onError);
     return {
       destroy: () => {
+        stopSuppressingSubtitles();
         video.removeEventListener("error", onError);
         video.pause();
         video.removeAttribute("src");
@@ -264,6 +298,7 @@ function participantVideo(video, message, url) {
       },
     };
   }
+  stopSuppressingSubtitles();
   message.textContent = translate("participants.player_unsupported");
   return { destroy: () => {} };
 }
@@ -852,6 +887,7 @@ async function showTranscriptViewer(jobId) {
     currentSegmentId: null, player: null, lastProgressSavedAt: 0,
   };
   select.replaceChildren();
+  select.closest(".version-selector")?.classList.toggle("hidden", !isAdmin());
   message.textContent = translate("viewer.loading");
   $("#transcriptContent").replaceChildren();
   $("#transcriptVideoContainer").hidden = false;
@@ -974,11 +1010,9 @@ async function saveParticipantReview() {
       ? `${translate("participants.saved_partial")}: ${result.unresolved_labels.join(", ")}`
       : translate("participants.saved");
     if (result.confirmed) {
-      const confirmedJobId = state.participantReview.jobId;
       destroyParticipantPlayers();
       $("#participantReviewViewer").close();
       await loadHistory();
-      if (state.job?.id === confirmedJobId) await refreshJob();
     }
   } catch (error) {
     $("#participantReviewMessage").textContent = error.message;
@@ -998,18 +1032,24 @@ function setupReviewPlayer(url) {
   const video = $("#reviewVideo");
   const message = $("#reviewPlayerMessage");
   message.textContent = "";
+  const stopSuppressingSubtitles = suppressVideoSubtitles(video);
   if (window.Hls?.isSupported()) {
-    const hls = new window.Hls({ enableWorker: true });
+    const hls = new window.Hls({ enableWorker: true, renderTextTracksNatively: false });
     hls.loadSource(url);
     hls.attachMedia(video);
+    hls.on(window.Hls.Events.MANIFEST_PARSED, () => {
+      hls.subtitleDisplay = false;
+      hls.subtitleTrack = -1;
+    });
     hls.on(window.Hls.Events.ERROR, (_event, data) => {
       if (data?.fatal) message.textContent = translate("participants.player_error");
     });
-    state.review.player = { destroy: () => { hls.destroy(); video.pause(); } };
+    state.review.player = { destroy: () => { stopSuppressingSubtitles(); hls.destroy(); video.pause(); } };
   } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
     video.src = url;
-    state.review.player = { destroy: () => { video.pause(); video.removeAttribute("src"); video.load(); } };
+    state.review.player = { destroy: () => { stopSuppressingSubtitles(); video.pause(); video.removeAttribute("src"); video.load(); } };
   } else {
+    stopSuppressingSubtitles();
     message.textContent = translate("participants.player_unsupported");
   }
 }
@@ -1513,10 +1553,11 @@ function renderActiveReviewRow(row, segment, candidate, review, meta, editContex
     splitButton.hidden = false;
     splitReset.hidden = false;
   }
-  if (!editContext.isNeighbor && candidate.status === "PENDING" && candidate.candidate_type === "SPEAKER_BOUNDARY" && Number.isInteger(candidate.proposed_split_at)) {
+  if (!editContext.isNeighbor && candidate.status === "PENDING" && Number.isInteger(candidate.proposed_split_at)) {
     proposalLabel.textContent = translate("review.proposed_split");
     proposalLabel.hidden = false;
     row.insertBefore(proposalLabel, splitParts);
+    if (typeof candidate.proposed_text === "string") editor.value = candidate.proposed_text;
     const left = editor.value.slice(0, candidate.proposed_split_at).trimEnd();
     const right = editor.value.slice(candidate.proposed_split_at).trimStart();
     renderSplit(candidate.proposed_split_at, left, right,
@@ -1532,11 +1573,12 @@ async function saveInlineCandidate(candidate, editor, speaker, splitState, butto
     // the boundary from the current left part instead of sending the old
     // selection offset.
     const splitAt = splitState.position !== null ? splitState.left.length : null;
+    const proposalText = typeof candidate.proposed_text === "string" ? candidate.proposed_text : originalText;
     const proposalAccepted = candidate.candidate_type === "SPEAKER_BOUNDARY"
       && Number.isInteger(candidate.proposed_split_at)
       && splitAt === candidate.proposed_split_at
-      && splitState.left === editor.value.slice(0, splitAt).trimEnd()
-      && splitState.right === editor.value.slice(splitAt).trimStart()
+      && splitState.left === proposalText.slice(0, splitAt).trimEnd()
+      && splitState.right === proposalText.slice(splitAt).trimStart()
       && String(splitState.leftSpeaker || "") === String(candidate.proposed_left_speaker || "")
       && String(splitState.rightSpeaker || "") === String(candidate.proposed_right_speaker || "");
     const speakerUnchanged = String(speaker.value || "") === String(originalSpeaker || "");
@@ -1549,8 +1591,8 @@ async function saveInlineCandidate(candidate, editor, speaker, splitState, butto
     // For an untouched proposal keep the exact source text (including
     // whitespace/newlines).  Modified splits continue to use the edited
     // parts joined with a single separator.
-    const splitText = status === "ACCEPTED"
-      ? editor.value
+    const splitText = proposalAccepted
+      ? proposalText
       : (splitState.position !== null ? `${splitState.left} ${splitState.right}` : editor.value);
     const result = await request(`/jobs/${state.review.jobId}/review-draft`, {
       method: "PUT",
@@ -1583,7 +1625,10 @@ async function saveInlineCandidate(candidate, editor, speaker, splitState, butto
     $("#reviewMessage").classList.remove("error");
     renderReview();
   } catch (error) {
-    $("#reviewMessage").textContent = translate("review.save_failed");
+    const reason = String(error?.message || "").trim();
+    $("#reviewMessage").textContent = reason
+      ? `${translate("review.save_failed")} ${reason}`
+      : translate("review.save_failed");
     $("#reviewMessage").classList.add("error");
   } finally { button.disabled = false; }
 }
@@ -1603,17 +1648,6 @@ async function showReview(jobId) {
   } catch (error) {
     message.textContent = error.message;
   }
-}
-
-function renderArtifacts(artifacts) {
-  const container = $("#artifactList");
-  container.replaceChildren();
-  if (!artifacts.length) {
-    container.classList.add("hidden");
-    return;
-  }
-  container.appendChild(buildArtifactLinks(artifacts, state.job.id));
-  container.classList.remove("hidden");
 }
 
 function buildArtifactLinks(artifacts, jobId) {
@@ -1786,6 +1820,7 @@ async function openResultsViewer(jobId) {
   const content = $("#artifactViewerContent");
   const select = $("#artifactViewerSelect");
   select.replaceChildren();
+  select.closest(".artifact-viewer-document")?.classList.toggle("hidden", !isAdmin());
   content.textContent = "";
   message.textContent = translate("artifacts.loading");
   dialog.showModal();
@@ -1966,13 +2001,24 @@ function renderHistory() {
     infoButton.textContent = translate("history.info");
     infoButton.addEventListener("click", () => showJobInfo(job.id));
     actions.appendChild(infoButton);
-    const historyButton = document.createElement("button");
-    historyButton.type = "button";
-    historyButton.className = "secondary-button";
-    historyButton.textContent = translate("history.processing");
-    historyButton.addEventListener("click", () => showJobHistory(job.id));
-    actions.appendChild(historyButton);
-    if (["WAITING_FOR_PARTICIPANTS", "IN_REVIEW", "FINISHED"].includes(job.status)) {
+    if (isAdmin()) {
+      const historyButton = document.createElement("button");
+      historyButton.type = "button";
+      historyButton.className = "secondary-button";
+      historyButton.textContent = translate("history.processing");
+      historyButton.addEventListener("click", () => showJobHistory(job.id));
+      actions.appendChild(historyButton);
+    }
+    if (isAdmin() && job.status === "CANCELLED") {
+      const retryButton = document.createElement("button");
+      retryButton.type = "button";
+      retryButton.className = "results-button";
+      retryButton.textContent = translate("history.retry");
+      retryButton.addEventListener("click", () => retryHistoryJob(job.id, retryButton));
+      actions.appendChild(retryButton);
+    }
+    if ((isAdmin() && ["WAITING_FOR_PARTICIPANTS", "IN_REVIEW", "FINISHED"].includes(job.status))
+        || (!isAdmin() && job.has_transcript)) {
       const button = document.createElement("button");
       button.type = "button";
       button.className = "results-button";
@@ -1988,7 +2034,16 @@ function renderHistory() {
       viewButton.addEventListener("click", () => showTranscriptViewer(job.id));
       actions.appendChild(viewButton);
     }
-    if (job.status === "WAITING_FOR_PARTICIPANTS") {
+    const queueState = String(job.background_operation?.status || "").toUpperCase();
+    if (isAdmin() && !["CLAIMED", "RUNNING"].includes(queueState)) {
+      const deleteButton = document.createElement("button");
+      deleteButton.type = "button";
+      deleteButton.className = "danger-button";
+      deleteButton.textContent = translate("delete.button");
+      deleteButton.addEventListener("click", () => confirmDeleteJob(job));
+      actions.appendChild(deleteButton);
+    }
+    if (isAdmin() && job.status === "WAITING_FOR_PARTICIPANTS") {
       const participantsButton = document.createElement("button");
       participantsButton.type = "button";
       participantsButton.className = "results-button history-participant-action";
@@ -1999,7 +2054,7 @@ function renderHistory() {
       participantsButton.addEventListener("click", () => showParticipantReview(job.id));
       actions.appendChild(participantsButton);
     }
-    if (job.status === "IN_REVIEW") {
+    if (isAdmin() && job.status === "IN_REVIEW") {
       const reviewButton = document.createElement("button");
       reviewButton.type = "button";
       reviewButton.className = "results-button history-participant-action";
@@ -2134,6 +2189,104 @@ async function loadHistoryArtifacts(job, parent) {
   }
 }
 
+async function retryHistoryJob(jobId, button) {
+  const originalText = button.textContent;
+  button.disabled = true;
+  button.textContent = translate("history.retrying");
+  try {
+    const result = await request(`/jobs/${jobId}/retry`, { method: "POST" });
+    if (result.queue_status === "REGISTRATION_ERROR") {
+      throw new Error(result.error_message || translate("errors.request"));
+    }
+    await loadHistory();
+  } catch (error) {
+    button.disabled = false;
+    button.textContent = originalText;
+    showErrorOverlay(userError(error));
+  }
+}
+
+function confirmDeleteJob(job) {
+  const dialog = $("#deleteJobConfirm");
+  dialog.dataset.jobId = String(job.id);
+  $("#deleteJobConfirmMessage").textContent = translate("delete.message").replace("{title}", job.title || `#${job.id}`);
+  dialog.showModal();
+}
+
+async function deleteConfirmedJob() {
+  const dialog = $("#deleteJobConfirm");
+  const jobId = Number(dialog.dataset.jobId);
+  const button = $("#deleteJobAccept");
+  button.disabled = true;
+  try {
+    await request(`/jobs/${jobId}/delete`, { method: "POST", body: JSON.stringify({ confirm: true }) });
+    dialog.close();
+    await loadHistory();
+  } catch (error) {
+    dialog.close();
+    showErrorOverlay(userError(error));
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function authRequest(path, options = {}) {
+  const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+  if (state.csrfToken && String(options.method || "GET").toUpperCase() === "POST") {
+    headers["X-CSRF-Token"] = state.csrfToken;
+  }
+  return fetch(`/api/auth${path}`, { ...options, credentials: "same-origin", headers });
+}
+
+async function showLogin() {
+  $("#appShell").classList.add("hidden");
+  $("#loginView").classList.remove("hidden");
+  const response = await authRequest("/google/config");
+  const config = response.ok ? await response.json() : { enabled: false };
+  if (!config.enabled) {
+    $("#loginMessage").textContent = translate("auth.not_configured");
+    return;
+  }
+  const renderGoogle = () => {
+    if (!window.google?.accounts?.id) {
+      window.setTimeout(renderGoogle, 100);
+      return;
+    }
+    window.google.accounts.id.initialize({
+      client_id: config.client_id,
+      callback: async ({ credential }) => {
+        const login = await authRequest("/google", {
+          method: "POST",
+          body: JSON.stringify({ id_token: credential }),
+        });
+        if (!login.ok) {
+          $("#loginMessage").textContent = translate("auth.failed");
+          return;
+        }
+        await initializeSession();
+      },
+    });
+    window.google.accounts.id.renderButton($("#googleSignIn"), { theme: "outline", size: "large" });
+  };
+  renderGoogle();
+}
+
+async function initializeSession() {
+  const response = await authRequest("/me");
+  if (response.status === 401) {
+    await showLogin();
+    return;
+  }
+  if (!response.ok) throw new Error(translate("auth.failed"));
+  state.user = await response.json();
+  state.csrfToken = state.user.csrf_token;
+  $("#loginView").classList.add("hidden");
+  $("#appShell").classList.remove("hidden");
+  $("#sourceCard").classList.toggle("hidden", !isAdmin());
+  $("#signedInUser").textContent = `${state.user.display_name} (${state.user.role})`;
+  await loadHistory();
+}
+
 async function loadHistory() {
   const [jobsResult] = await Promise.allSettled([request("/jobs")]);
   if (jobsResult.status === "rejected") throw jobsResult.reason;
@@ -2166,30 +2319,6 @@ function scheduleHistoryPolling() {
   }, POLL_INTERVAL_MS);
 }
 
-async function refreshJob() {
-  if (!state.job) return;
-  const [job, events] = await Promise.all([
-    request(`/jobs/${state.job.id}`),
-    request(`/jobs/${state.job.id}/events`),
-  ]);
-  renderJob(job);
-  renderEvents(events);
-  if (STOP_POLL_STATUSES.has(job.status)) {
-    stopPolling();
-    if (["WAITING_FOR_PARTICIPANTS", "IN_REVIEW", "FINISHED"].includes(job.status)) renderArtifacts(await request(`/jobs/${job.id}/artifacts`));
-  }
-}
-
-function startPolling() {
-  stopPolling();
-  state.pollTimer = window.setInterval(() => {
-    refreshJob().catch(() => {
-      state.staleJobStatus = true;
-      $("#jobStatus").classList.add("is-stale");
-    });
-  }, POLL_INTERVAL_MS);
-}
-
 function stopPolling() {
   if (state.pollTimer) window.clearInterval(state.pollTimer);
   state.pollTimer = null;
@@ -2210,6 +2339,9 @@ $("#resolveForm").addEventListener("submit", async (event) => {
     renderMetadata(state.resolved);
     renderMediaChoices(state.resolved.media_items || []);
     setMessage("#resolveMessage", translate("source.resolved"));
+    if (state.resolved.media_items?.length === 1 && state.resolved.media_items[0].transcription_mode === "ASR") {
+      requestAsrApproval(0);
+    }
   } catch (error) {
     setMessage("#resolveMessage", "");
     showErrorOverlay(userError(error));
@@ -2227,7 +2359,13 @@ $("#jobForm").addEventListener("submit", async (event) => {
   button.disabled = true;
   setMessage("#jobMessage", translate("media.creating"));
   try {
-    const item = state.resolved.media_items[Number(selected.value)];
+    const selectedIndex = Number(selected.value);
+    const item = state.resolved.media_items[selectedIndex];
+    if (item.transcription_mode === "ASR" && !state.approvedAsrMedia.has(selectedIndex)) {
+      setMessage("#jobMessage", "");
+      requestAsrApproval(selectedIndex);
+      return;
+    }
     const job = await request("/jobs", {
       method: "POST",
       body: JSON.stringify({
@@ -2239,7 +2377,6 @@ $("#jobForm").addEventListener("submit", async (event) => {
         published_date: state.resolved.published_date,
       }),
     });
-    state.job = job;
     stopPolling();
     resetResolveFlow();
     await loadHistory();
@@ -2258,7 +2395,18 @@ $("#clearUrlButton").addEventListener("click", () => {
   if (!$("#clearUrlButton").disabled) resetResolveFlow();
 });
 $("#cancelMediaButton").addEventListener("click", resetResolveFlow);
+$("#missingVttCancel").addEventListener("click", cancelAsrMedia);
+$("#missingVttAccept").addEventListener("click", approveAsrMedia);
+$("#deleteJobCancel").addEventListener("click", () => $("#deleteJobConfirm").close());
+$("#deleteJobAccept").addEventListener("click", deleteConfirmedJob);
+$("#logoutButton").addEventListener("click", async () => {
+  await authRequest("/logout", { method: "POST", body: "{}" });
+  window.location.reload();
+});
 
 loadTranslations()
-  .then(() => loadHistory())
-  .catch((error) => setMessage("#historyMessage", error.message, true));
+  .then(() => initializeSession())
+  .catch((error) => {
+    $("#loginView").classList.remove("hidden");
+    $("#loginMessage").textContent = error.message;
+  });

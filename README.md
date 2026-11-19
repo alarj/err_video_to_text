@@ -10,6 +10,13 @@ Eraldi on katsetatud erinevaid masinõppe mudeleid tuvastamaks iniese sekkumise 
 
 ## MVP3 
 
+Kui video on olemas, kuid VTT puudub, saab kasutaja
+valida TTÜ loenguprojektiga sama TalTechNLP eestikeelse ASR-i varutee;
+FastAPI loob siis ühe saateprotsessi ning registreerib sellele kohe eraldi ASR-
+ja diariseerimistoimingu. ORDS käivitab diariseerimise pärast ASR-i. Workerid
+ei registreeri järgnevaid töid.
+Olemasoleva VTT töötlus jääb muutmata.
+
 MVP3 viis veebirakenduse taustatööd süsteemi kesksele järjekorrale. See on
 ainus autoriteetne järjekord; Oracle'i `background_operations` säilitab ainult
 ERR-i protsessi ja keskse järjekorra töö seose ning kohaliku täitmise tulemuse. Eraldi
@@ -21,6 +28,17 @@ serveri dokumendis `/home/ubuntu/projektid/jenkins/docs/api.md`.
 
 MVP4 videoga transkriptsioonivaate nõuded ja lahendus on dokumendis
 [`docs/mvp4_videovaade.md`](docs/mvp4_videovaade.md).
+
+MVP4 lisab Google'i sessiooniautendi ning rollid `USER` ja `ADMIN`.
+Esmakordne kasutaja luuakse rolliga `USER`; administraatori roll määratakse
+andmebaasis. `USER` näeb ainult „Vaade” tingimusele vastavaid saateid ning
+ainult viimast transkriptsiooniversiooni. `ADMIN` säilitab kogu senise
+funktsionaalsuse ja saab saate kinnitusega soft delete'ida, välja arvatud
+tegelikult `CLAIMED`/`RUNNING` taustatöö ajal.
+
+Brauseri taasesituses jäetakse olemasolevad HLS URL-id muutmata. Ainult tuntud
+ERR-i `dash/vod` ja `dash/etvsaated` manifestid esitatakse brauserile sama
+meedia HLS-sõsarlingina; andmebaasis säilib algne kanoniline URL.
 
 ## MVP3 taustatöö
 
@@ -41,10 +59,25 @@ ORDS-i haldusvaate informatiivne `media_title` sisaldab alati saate tegelikku
 toimumis-/avaldamiskuupäeva kujul `YYYY-MM-DD — pealkiri`. Vanu olemasolevaid
 saateid MVP3 migratsioon ORDS-i tagantjärele ei registreeri.
 
-Vajalikud serveri seadistused on `.env.example` failis: `ORDS_BASE_URL`,
+Töötlemise ajaloo katkestatud (`CANCELLED`) töö juures kuvatakse nupp
+„Töötle uuesti”. See ei jätka ega ava vana tööd: API loob sama allika ja meedia
+jaoks uue protsessi, uue `background_operations` kirje ning uue ORDS-i
+`diarization` töö. Vana protsess jääb muutmata auditajalukku ja uue ORDS-i töö
+`previous_job_id` on `null`. Kui samal meedial on juba aktiivne protsess, uut
+tööd ei looda.
+
+VTT parser jätab töötlusest välja cue'd, mille tekst on pärast inline-tag'ide
+eemaldamist ja tühikute kärpimist tühi. Algne `original.vtt` säilib muutmata;
+sisuliste cue'de algsed identifikaatorid ja ajad säilivad. Nii ei teki
+`transcript.json`-i ega Oracle'i `TRANSCRIPT_SEGMENTS.TEXT` veergu tühje
+tekstisegmente.
+
+Vajalikud serveri seadistused on `.env.example` failis: `GOOGLE_CLIENT_ID`,
+`SESSION_SECRET`, `ORDS_BASE_URL`,
 `ORDS_OAUTH_CLIENT_ID`, `ORDS_OAUTH_CLIENT_SECRET`, claim'i ja heartbeat'i
 intervallid ning `WORKER_HOST_ID`. Enne uue koodi käivitamist tuleb rakendada
-`db/schema/008_mvp3_ords_queue.sql`; migratsiooni ja deploy'd ei tohi teha
+`db/schema/008_mvp3_ords_queue.sql` ja autentimiseks
+`db/schema/009_google_auth.sql`; migratsiooni ja deploy'd ei tohi teha
 vastupidises järjekorras.
 
 ## Kursusetöö mudelkatse GNU Octave'is

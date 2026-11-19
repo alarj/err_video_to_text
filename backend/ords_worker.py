@@ -9,13 +9,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app.database.oracle import connection
-from app.services.materializer import materialize, prepare
-from app.services.ords import DIARIZATION_JOB_TYPE, OrdsClient, OrdsError, OrdsSettings
+from app.services.materializer import artifact_metadata, materialize, prepare
+from app.services.ords import ASR_JOB_TYPE, DIARIZATION_JOB_TYPE, OrdsClient, OrdsError, OrdsSettings
 from app.services.resolver import resolve
 from err2text.config import ensure_external_output, settings
 from err2text.errors import PipelineError
 from err2text.models import RunContext
-from err2text.pipeline import complete_diarization, prepare_media
+from err2text.pipeline import complete_asr, complete_diarization, prepare_media
 
 
 LOGGER = logging.getLogger("err2text.worker")
@@ -28,7 +28,7 @@ class OracleOperationRepository:
             cursor.execute(
                 """SELECT bo.operation_id, bo.operation_type, bo.ords_job_id,
                           bo.local_started_at, bo.local_outcome,
-                          p.id, p.status, s.url, m.canonical_url,
+                          p.id, p.status, s.url, m.canonical_url, p.media_item_id,
                           a.id, a.activity_type
                      FROM background_operations bo
                      JOIN processes p ON p.id = bo.process_id
@@ -58,8 +58,9 @@ class OracleOperationRepository:
             "process_status": str(row[6]),
             "source_url": str(row[7]),
             "media_url": str(row[8]),
-            "activity_id": int(row[9]),
-            "activity_type": str(row[10]),
+            "media_item_id": int(row[9]),
+            "activity_id": int(row[10]),
+            "activity_type": str(row[11]),
         }
 
     def bind_ords_job(self, operation_id: int, ords_job_id: int) -> None:
@@ -84,6 +85,18 @@ class OracleOperationRepository:
     def mark_started(self, operation_id: int, activity_id: int) -> None:
         with connection() as conn:
             cursor = conn.cursor()
+            cursor.execute(
+                """SELECT p.id
+                     FROM background_operations bo
+                     JOIN processes p ON p.id = bo.process_id
+                    WHERE bo.operation_id = :operation_id
+                      AND bo.end_date IS NULL AND p.end_date IS NULL
+                    FOR UPDATE""",
+                {"operation_id": operation_id},
+            )
+            if cursor.fetchone() is None:
+                conn.rollback()
+                raise KeyError(operation_id)
             cursor.execute(
                 """UPDATE background_operations
                       SET local_started_at = COALESCE(local_started_at, SYSTIMESTAMP),
@@ -142,7 +155,10 @@ class Worker:
         self.repository = repository
         self.ords = ords
         self.sleeper = sleeper
-        self.pipeline_runner = pipeline_runner or run_diarization_operation
+        self.pipeline_runners = {
+            DIARIZATION_JOB_TYPE: pipeline_runner or run_diarization_operation,
+            ASR_JOB_TYPE: pipeline_runner or run_asr_operation,
+        }
         self.identity = {
             "worker_instance_id": f"err-video-to-text-{uuid.uuid4()}",
             "host_id": ords.settings.host_id,
@@ -196,7 +212,8 @@ class Worker:
         if not isinstance(parameters, dict) or _integer(parameters.get("process_id")) != context["process_id"]:
             self._fail_validation(job, context, "INVALID_PARAMETERS", "process_id does not match")
             return
-        if job.get("job_type_code") != context["operation_type"] or context["operation_type"] != DIARIZATION_JOB_TYPE:
+        operation_type = str(context["operation_type"])
+        if job.get("job_type_code") != operation_type or operation_type not in self.pipeline_runners:
             self._fail_validation(job, context, "INVALID_JOB_TYPE", "job_type_code does not match")
             return
         try:
@@ -217,7 +234,7 @@ class Worker:
             )
             return
         if recovered and context.get("local_started_at") is not None:
-            message = "Worker restarted after local diarization had started"
+            message = f"Worker restarted after local {operation_type} processing had started"
             finish_failure(context["process_id"], context["activity_id"], RuntimeError(message))
             self.repository.mark_completed(operation_id, "INTERRUPTED", "WORKER_RESTART", message)
             self.ords.complete(
@@ -229,7 +246,17 @@ class Worker:
             )
             return
 
-        self.repository.mark_started(operation_id, context["activity_id"])
+        try:
+            self.repository.mark_started(operation_id, context["activity_id"])
+        except KeyError:
+            self.ords.complete(
+                job,
+                self.identity,
+                outcome="INTERRUPTED",
+                exit_code=0,
+                end_reason="APPLICATION_OPERATION_NOT_FOUND",
+            )
+            return
         try:
             self.ords.start(job, self.identity)
         except OrdsError:
@@ -244,9 +271,9 @@ class Worker:
         )
         heartbeat.start()
         try:
-            self.pipeline_runner(context)
+            self.pipeline_runners[operation_type](context)
         except Exception as exc:
-            LOGGER.exception("Diarization operation failed operation_id=%d", operation_id)
+            LOGGER.exception("%s operation failed operation_id=%d", operation_type, operation_id)
             finish_failure(context["process_id"], _active_activity_id(context["process_id"]), exc)
             code = _error_code(exc)
             message = str(exc)[:2000] or code
@@ -318,12 +345,136 @@ def run_diarization_operation(activity: dict[str, Any]) -> None:
     if selected is None:
         raise RuntimeError("Selected media is no longer present in resolver response")
 
-    prepared = prepare_media(context, config, int(selected["index"]))
+    generated_vtt_path = None
+    asr_words_path = None
+    if selected.get("transcription_mode") == "ASR":
+        generated_vtt_path, asr_words_path = _latest_asr_artifacts(process_id)
+    prepared = prepare_media(
+        context,
+        config,
+        int(selected["index"]),
+        generated_vtt_path=generated_vtt_path,
+    )
     if activity["activity_type"] == "DOWNLOADING":
         activity_id = transition_to_diarizing(process_id, activity_id)
-    result_dir = complete_diarization(prepared, context, config)
+    result_dir = complete_diarization(prepared, context, config, asr_words_path=asr_words_path)
     materializing_id = transition_to_materializing(process_id, activity_id)
     materialize_automatic_draft(process_id, materializing_id, result_dir)
+
+
+def run_asr_operation(activity: dict[str, Any]) -> None:
+    process_id = int(activity["process_id"])
+    activity_id = int(activity["activity_id"])
+    if activity["activity_type"] != "DOWNLOADING":
+        raise RuntimeError(f"Expected DOWNLOADING activity, got {activity['activity_type']}")
+    config = settings()
+    output_dir = ensure_external_output(
+        config.runtime_root / "outputs" / f"process-{process_id}", config
+    )
+    context = RunContext(
+        source_url=str(activity["source_url"]),
+        output_dir=str(output_dir),
+        work_key=f"process-{process_id}",
+    )
+    resolved = resolve(str(activity["source_url"]))
+    selected = next(
+        (
+            item for item in resolved["media_items"]
+            if item.get("canonical_url")
+            and _same_url(str(item["canonical_url"]), str(activity["media_url"]))
+        ),
+        None,
+    )
+    if selected is None and len(resolved["media_items"]) == 1:
+        selected = resolved["media_items"][0]
+    if selected is None:
+        raise RuntimeError("Selected media is no longer present in resolver response")
+    prepared = prepare_media(
+        context,
+        config,
+        int(selected["index"]),
+        allow_missing_vtt=True,
+    )
+    result_dir = complete_asr(prepared, context, config)
+    finish_asr_process(process_id, activity_id, result_dir)
+
+
+def _latest_asr_artifacts(process_id: int) -> tuple[Path, Path]:
+    with connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT
+                       MAX(CASE WHEN ar.artifact_type = 'AUTOMATIC_ASR_VTT' THEN ar.path END),
+                       MAX(CASE WHEN ar.artifact_type = 'AUTOMATIC_ASR_JSON' THEN ar.path END)
+                 FROM processes p
+                 JOIN background_operations bo ON bo.process_id = p.id
+                 JOIN activities act ON act.process_id = p.id
+                 JOIN activity_artifacts aa ON aa.activity_id = act.id AND aa.end_date IS NULL
+                 JOIN artifacts ar ON ar.id = aa.artifact_id AND ar.end_date IS NULL
+                WHERE p.id = :process_id
+                  AND p.end_date IS NULL
+                  AND bo.operation_type = 'asr'
+                  AND bo.local_outcome = 'SUCCEEDED'
+                  AND bo.end_date IS NULL
+                  AND ar.artifact_type IN ('AUTOMATIC_ASR_VTT', 'AUTOMATIC_ASR_JSON')
+                GROUP BY bo.local_completed_at, bo.operation_id
+                HAVING COUNT(DISTINCT ar.artifact_type) = 2
+                ORDER BY bo.local_completed_at DESC, bo.operation_id DESC
+                FETCH FIRST 1 ROW ONLY""",
+            {"process_id": process_id},
+        )
+        row = cursor.fetchone()
+    if row is None or row[0] is None or row[1] is None:
+        raise RuntimeError("Successful ASR artifacts are not available")
+    runtime_root = settings().runtime_root.resolve()
+    paths = tuple(Path(str(value)).resolve() for value in row)
+    for path in paths:
+        if path != runtime_root and runtime_root not in path.parents:
+            raise RuntimeError("ASR artifact path is outside runtime root")
+        if not path.is_file():
+            raise RuntimeError("ASR artifact file is missing")
+    return paths[0], paths[1]
+
+
+def finish_asr_process(process_id: int, activity_id: int, result_dir: Path) -> None:
+    artifact_types = {
+        "normalized.vtt": "AUTOMATIC_ASR_VTT",
+        "asr_transcript.json": "AUTOMATIC_ASR_JSON",
+        "resolver.json": "RESOLVER_JSON",
+        "run_metadata.json": "RUN_METADATA_JSON",
+    }
+    artifacts = [
+        artifact_metadata(path, artifact_type=artifact_types[path.name], transcript_artifact=False)
+        for path in sorted(result_dir.iterdir())
+        if path.is_file() and path.name in artifact_types
+    ]
+    if not any(item["artifact_type"] == "AUTOMATIC_ASR_VTT" for item in artifacts):
+        raise RuntimeError("ASR did not produce a VTT artifact")
+    with connection() as conn:
+        cursor = conn.cursor()
+        for artifact in artifacts:
+            artifact_var = cursor.var(int)
+            cursor.execute(
+                """INSERT INTO artifacts (artifact_type, path, content_type, size_byte, sha256)
+                   VALUES (:artifact_type, :path, :content_type, :size_byte, :sha256)
+                   RETURNING id INTO :artifact_id""",
+                {
+                    "artifact_type": artifact["artifact_type"],
+                    "path": artifact["path"],
+                    "content_type": artifact["content_type"],
+                    "size_byte": artifact["size_byte"],
+                    "sha256": artifact["sha256"],
+                    "artifact_id": artifact_var,
+                },
+            )
+            cursor.execute(
+                "INSERT INTO activity_artifacts (activity_id, artifact_id) VALUES (:activity_id, :artifact_id)",
+                {"activity_id": activity_id, "artifact_id": int(artifact_var.getvalue()[0])},
+            )
+        # ASR is only the first background operation of this process.  Keep the
+        # shared DOWNLOADING activity open; the dependent diarization operation
+        # closes it when it transitions the same process to DIARIZING.
+        conn.commit()
 
 
 def transition_to_diarizing(process_id: int, previous_activity_id: int) -> int:

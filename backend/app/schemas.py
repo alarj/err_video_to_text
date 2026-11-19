@@ -17,6 +17,7 @@ class MediaCandidate(BaseModel):
     duration_seconds: float | None = None
     media_type: str | None = None
     assets: list[dict[str, str]] = Field(default_factory=list)
+    transcription_mode: Literal["VTT", "ASR"] = "VTT"
 
 
 class CreateJobRequest(BaseModel):
@@ -35,6 +36,10 @@ class JobResponse(BaseModel):
     reused: bool = False
     queue_status: str | None = None
     error_message: str | None = None
+
+
+class DeleteJobRequest(BaseModel):
+    confirm: bool
 
 
 class ParticipantCreateRequest(BaseModel):

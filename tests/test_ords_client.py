@@ -66,6 +66,38 @@ def test_registration_uses_operation_id_and_dated_media_title() -> None:
     }
 
 
+def test_asr_registration_can_precede_dependent_diarization() -> None:
+    opener = FakeOpener()
+    client = OrdsClient(settings(), opener=opener, clock=lambda: 100.0, sleeper=lambda _: None)
+
+    client.register_job(
+        operation_id=44,
+        operation_type="asr",
+        process_id=12,
+        idempotency_key="err_video_to_text:asr:uuid",
+        media_title="2026-11-18 — Saade",
+        media_published_date="2026-11-18T00:00:00Z",
+    )
+    client.register_job(
+        operation_id=45,
+        operation_type="diarization",
+        process_id=12,
+        idempotency_key="err_video_to_text:diarization:uuid",
+        media_title="2026-11-18 — Saade",
+        media_published_date="2026-11-18T00:00:00Z",
+        previous_job_id=321,
+    )
+
+    asr_payload = json.loads(opener.requests[1].data.decode("utf-8"))
+    diarization_payload = json.loads(opener.requests[2].data.decode("utf-8"))
+    assert asr_payload["job_type_code"] == "asr"
+    assert asr_payload["parameters"]["process_id"] == 12
+    assert asr_payload["previous_job_id"] is None
+    assert diarization_payload["job_type_code"] == "diarization"
+    assert diarization_payload["parameters"]["process_id"] == 12
+    assert diarization_payload["previous_job_id"] == 321
+
+
 def test_token_is_reused_for_job_status() -> None:
     opener = FakeOpener()
     client = OrdsClient(settings(), opener=opener, clock=lambda: 100.0, sleeper=lambda _: None)

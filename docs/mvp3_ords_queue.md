@@ -25,8 +25,9 @@ kehtiva ORDS-i claim'i alusel. ERR-i tabelid `processes` ja `activities`
 kirjeldavad äriprotsessi ning selle etappe, kuid ei ole järjekord.
 `execution_started_at` on ainult kohaliku etapi tegeliku alguse auditiväli.
 
-Töötlemise ajaloo vaates kuvatakse ORDS-i kaudu loodud protsessil automaatne
-`diarization` ühe ORDS-toiminguna ning sellele järgnevad kohalikud
+Töötlemise ajaloo vaates kuvatakse VTT-ga protsessil automaatne `diarization`
+ühe ORDS-toiminguna. VTT-ta meedia korral on `asr` ja `diarization` kaks
+eraldi protsessi ning kaks eraldi ORDS-toimingut. Neile järgnevad kohalikud
 kasutajaetapid (näiteks osalejate ülevaatus). ORDS-ile eelnenud protsessidel
 `background_operations` kirjet ei ole ja nende olemasolev `activities` ajalugu
 kuvatakse muutmata.
@@ -56,11 +57,14 @@ põhimustriga tabeli `background_operations`. Kirje sisaldab:
 
 Tabel ei dubleeri ORDS-i järjekorra staatust. `ords_job_id` unikaalsus ja
 idempotentsusvõti seovad ühe kohaliku toimingu ühe keskse tööga. MVP3 esimene
-ja ainus töötüüp on `diarization`.
+toiminguliigid on `asr` ja `diarization`.
 
 ## 5. Töö loomine
 
-Pärast kasutaja kinnitust teeb API järgmise kohaliku tehingu:
+Pärast kasutaja kinnitust teeb API järgmise kohaliku tehingu. Olemasoleva VTT
+korral luuakse üks diariseerimisprotsess. Puuduva VTT korral luuakse kaks
+eraldi `processes` rida ja kummalegi oma `background_operations` kirje:
+ASR ning diariseerimine.
 
 1. salvestab allika ja valitud meedia;
 2. loob uue `processes` rea staatusega `DIARIZING`;
@@ -68,8 +72,14 @@ Pärast kasutaja kinnitust teeb API järgmise kohaliku tehingu:
 4. loob `background_operations` rea ja muutumatu idempotentsusvõtme;
 5. commit'ib kohaliku tehingu.
 
-Seejärel registreerib API töö `POST /application/jobs` kaudu. Tehniline leping
-on:
+Seejärel registreerib API töö või tööd `POST /application/jobs` kaudu. VTT-ta
+meedia korral registreeritakse esmalt `asr` töö `previous_job_id = null`
+väärtusega. API kasutab vastuseks saadud ORDS-i `job_id` väärtust kohe eraldi
+diariseerimistöö registreerimisel `previous_job_id` väärtusena. Mõlemad tööd
+on seega registreeritud enne FastAPI päringu lõppu; worker ei registreeri
+kunagi järgnevaid töid.
+
+Tavalise VTT-ga diariseerimistöö leping on:
 
 ```json
 {
@@ -97,20 +107,40 @@ kohalikult.
 
 ## 6. Diariseerimistöö ulatus
 
-Üks `diarization` töö täidab järjest kogu automaatse algvoo:
+Olemasoleva VTT-ga `diarization` töö täidab automaatse algvoo:
 
 1. lahendab salvestatud allika uuesti ja leiab valitud meedia;
-2. laadib alla audio ning VTT;
-3. säilitab algse VTT, valideerib ja normaliseerib tööversiooni;
+2. laadib alla audio ja kasutab ERR-i VTT-d;
+3. säilitab ning normaliseerib VTT;
 4. teeb audio diariseerimise;
 5. liidab diariseerimise VTT tekstiga;
 6. materialiseerib `AUTOMATIC_DRAFT` versiooni ja selle artefaktid;
 7. viib protsessi kasutaja osalejate ülevaatuse algolekusse.
 
-Audio ja VTT allalaadimine on diariseerimistöö osa ning toimub pärast ORDS-i
-claim'i. Eraldi `DOWNLOADING` taustatööd ega ORDS-i tööd ei looda. Kui meediat
-või VTT-d ei saa hankida või VTT ei ole kasutatav, lõpeb sama töö veaga ja
-diariseerimist ei jätkata.
+Puuduv VTT ei ole meedia puudumise viga:
+URL-i kontroll tagastab leitud meedia `ASR` valikuna ning protsess ja ORDS-i
+tööd luuakse alles pärast kasutaja valikut „Transkribeerime ise”. Valik
+„Loobume video laadimisest” ei loo protsessi ega järjekorratööd.
+
+Sama saateprotsessi ASR-toiming laadib audio, transkribeerib selle pin'itud TalTechNLP
+`verbatim-2604` mudeliga ja salvestab sõnaajatemplitest valdavalt
+4–7-sekundilised cue'd. Eelistatakse lausemärki või loomulikku pausi ning
+rakendatakse 10-sekundilist ülempiiri. ASR-i toorväljund säilib
+`asr_transcript.json` artefaktina ja loodud cue'd `normalized.vtt` artefaktina.
+ASR-toiming ei diariseeri ega registreeri töid.
+
+Sama saateprotsessi diariseerimistoiming muutub ORDS-is claim'itavaks alles
+pärast ASR-i edukat lõppu. See loeb sama protsessi ASR-i VTT-artefakti, teeb
+Pyannote'i diariseerimise ning materialiseerib tavapärase automaatse drafti.
+Diariseerimisworker ei transkribeeri ega registreeri töid. `original.vtt`
+tekib ainult ERR-ist tegelikult saadud VTT korral.
+
+VTT parser jätab enne diariseerimisega liitmist vahele cue'd, mille tekst on
+pärast inline-tag'ide eemaldamist ja tühikute kärpimist tühi. Tühja cue
+ajavahemikku ei materialiseerita `transcript.json`-i ega
+`TRANSCRIPT_SEGMENTS` tabelisse. `original.vtt` jääb muutmata ning alles
+jäävate cue'de lähte-ID-d ja ajavahemikud säilivad; vahele jäetud cue tõttu ei
+nummerdata järgnevaid lähte-ID-sid ümber.
 
 ## 7. Workeri protokoll
 
@@ -156,6 +186,27 @@ Kui restart katkestas juba alanud diariseerimise, märgitakse kohalik protsess
 katkestatuks ja ORDS lõpetatakse `INTERRUPTED` põhjusega `WORKER_RESTART`;
 pooleli jäänud rasket töötlust ei eeldata ohutult jätkatavaks.
 
+Katkestatud (`CANCELLED`) protsessi saab töötlemise ajaloo nupust „Töötle
+uuesti” uuesti esitada. `POST /api/v1/jobs/{process_id}/retry` lubab seda ainult
+katkestatud protsessile ja ainult juhul, kui samal meedial pole juba aktiivset
+protsessi. API lukustab lähteprotsessi kontrolli ajaks ning kasutab selle
+salvestatud `source_id`, `media_item_id`, avaldamiskuupäeva ja pealkirja.
+
+Kordusesitamist käsitletakse uue tööna:
+
+1. vana protsess ja selle toimingud jäävad muutmata auditajalukku;
+2. luuakse uus `processes` rida, esimene tegevus ja uus
+   `background_operations` rida uue idempotentsusvõtmega;
+3. ORDS-is registreeritakse uus `diarization` töö, mille
+   `application_job_id` on uue kohaliku toimingu ID, `parameters.process_id`
+   on uue protsessi ID ja `previous_job_id` on `null`;
+4. worker kirjutab tulemused uue protsessi väljundkataloogi ega kasuta vana
+   protsessi osalist väljundit.
+
+Kui uue töö ORDS-is registreerimine ebaõnnestub, salvestatakse viga uuele
+toimingule ning uus protsess lõpetatakse olekus `CANCELLED`. See ei anna
+õigust käivitada tööd kohalikult ega muuta algset katkestatud protsessi.
+
 ## 9. Kasutaja ülevaatus
 
 `WAITING_FOR_PARTICIPANTS` ja `IN_REVIEW` on kasutaja juhitud äriprotsessi
@@ -183,3 +234,10 @@ Koodi ei tohi võtta kasutusele enne migratsiooni, sest API sõltub
 `background_operations` tabelist. Migratsioon ei loo toiminguid olemasolevate
 saadete, varasemate protsesside ega pooleliolevate MVP2 tegevuste jaoks. Neid
 ei registreerita ORDS-is tagantjärele.
+
+MVP4 soft delete ei kustuta ORDS-i järjekorrakirjet. `CLAIMED` ja `RUNNING`
+tööd ei ole kustutatavad. Kui `QUEUED` või `HELD` töö rakenduse protsess
+vahepeal soft delete'itakse, lõpetab worker claim'imisel ORDS-i töö tulemusega
+`INTERRUPTED` ja põhjusega `APPLICATION_OPERATION_NOT_FOUND`, käivitamata
+pipeline'i. Protsessi rea lukustus workeri `mark_started` ja delete'i vahel
+tagab, et juba tegelikult alanud kohalikku tööd ei saa samal ajal kustutada.
