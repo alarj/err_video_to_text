@@ -23,6 +23,7 @@ def parse_timestamp(value: str) -> float:
 def parse_vtt(text: str) -> list[Cue]:
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     cues: list[Cue] = []
+    cue_number = 0
     index = 0
     while index < len(lines):
         line = lines[index].strip("\ufeff")
@@ -50,8 +51,10 @@ def parse_vtt(text: str) -> list[Cue]:
         while index < len(lines) and lines[index].strip():
             text_lines.append(lines[index].strip())
             index += 1
-        cue_number = len(cues) + 1
+        cue_number += 1
         cue_text = _TAG.sub("", "\n".join(text_lines)).strip()
+        if not cue_text:
+            continue
         cues.append(Cue(
             id=cue_id or f"cue_{cue_number:04d}",
             start=parse_timestamp(timing.group("start")),

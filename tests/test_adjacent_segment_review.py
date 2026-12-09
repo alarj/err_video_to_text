@@ -35,6 +35,21 @@ def test_rejected_neighbor_payload_keeps_text_but_rejected_candidate_does_not():
     assert 'text: status === "REJECTED" ? null : splitText' not in app_source
 
 
+def test_accepted_neighbor_edit_sends_editor_text_not_candidate_proposal():
+    app_source = Path("frontend_dist/assets/app.js").read_text(encoding="utf-8")
+
+    assert 'const splitText = proposalAccepted' in app_source
+    assert 'const splitText = status === "ACCEPTED"' not in app_source
+    assert ': (splitState.position !== null ? `${splitState.left} ${splitState.right}` : editor.value)' in app_source
+
+
+def test_review_save_error_includes_server_reason():
+    app_source = Path("frontend_dist/assets/app.js").read_text(encoding="utf-8")
+
+    assert 'const reason = String(error?.message || "").trim();' in app_source
+    assert '`${translate("review.save_failed")} ${reason}`' in app_source
+
+
 def test_review_request_supports_repeated_split_target():
     request = ReviewCandidateRequest.model_validate({
         "candidate_id": 131,

@@ -2,7 +2,10 @@ FROM python:3.12-slim
 
 ARG UGLYERR_REF
 ARG TORCH_VERSION=2.11.0
+ARG PYANNOTE_VERSION=4.0.7
 ARG YTDLP_VERSION
+ARG FASTER_WHISPER_VERSION
+ARG PYAV_VERSION
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg git \
     && rm -rf /var/lib/apt/lists/*
@@ -11,8 +14,19 @@ WORKDIR /app
 COPY pyproject.toml README.md process.py ./
 RUN test -n "$UGLYERR_REF" \
     && test -n "$YTDLP_VERSION" \
-    && pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch==${TORCH_VERSION}+cpu" "torchaudio==${TORCH_VERSION}+cpu" "torchcodec==0.13.0+cpu" \
-    && pip install --no-cache-dir "yt-dlp==${YTDLP_VERSION}" "pyannote.audio>=3.3" \
+    && test -n "$FASTER_WHISPER_VERSION" \
+    && test -n "$PYAV_VERSION" \
+    && pip install --no-cache-dir \
+        --index-url https://download.pytorch.org/whl/cpu \
+        --extra-index-url https://pypi.org/simple \
+        "torch==${TORCH_VERSION}+cpu" \
+        "torchaudio==${TORCH_VERSION}+cpu" \
+        "torchcodec==0.13.0+cpu" \
+        "yt-dlp==${YTDLP_VERSION}" \
+        "pyannote.audio==${PYANNOTE_VERSION}" \
+    && pip install --no-cache-dir \
+        "av==${PYAV_VERSION}" \
+        "faster-whisper==${FASTER_WHISPER_VERSION}" \
     && pip install --no-cache-dir "git+https://github.com/smarbaa/yt-dlp-ugly-err.git@${UGLYERR_REF}"
 COPY src ./src
 COPY backend ./backend

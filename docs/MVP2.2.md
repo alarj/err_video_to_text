@@ -418,6 +418,17 @@ Seejärel kehtivad järgmised reeglid:
 7. Kui vähemalt kahe sisulise label'i intervallid on järjestikused ja
    lauselõpu-baseline leiab sobiva tekstipiiri, kasutatakse kandidaaditüüpi
    `SPEAKER_BOUNDARY` ning UI kuvab süsteemi poolitusettepaneku.
+   Uuemate ERR-i VTT-de jaoks kontrollitakse pärast tavapärast lauselõppu ka
+   kujusid `väiketäht-+Suurtäht`, `[.!?]-+Suurtäht` ja
+   `väiketäht Suurtäht`. Need on ainult
+   varureeglid: cue sees peab olema täpselt üks Pyannote'i kõnelejamuutus,
+   mõlema kõneleja kestus peab olema vähemalt 0,500 sekundit ja tekstipiiri
+   hinnang peab jääma muutusest kuni 2,000 sekundi kaugusele. Üks või mitu
+   järjestikust sidekriipsu eemaldatakse poolitusettepanekust. Reegel ei poolita liitsõnu sidekriipsu
+   põhjal ilma sõltumatu Pyannote'i tõendita ning ükski ettepanek ei rakendu
+   ilma inimese kinnituseta. Juba materialiseeritud lahendamata kandidaatide
+   ettepanek arvutatakse lugemisel uuesti, kuid nende andmebaasikirjet ei
+   kirjutata ümber.
 8. Kui vähemalt kahe sisulise label'i intervallid on järjestikused, vähemalt
    üks kõrval-label ei ole lühike servaleke ja usaldusväärset tekstipiiri ei
    leita, kasutatakse kandidaaditüüpi `MULTI_SPEAKER_SEGMENT`. UI ei mõtle

@@ -34,7 +34,6 @@ CREATE TABLE background_operations (
     CONSTRAINT background_ops_previous_fk
         FOREIGN KEY (process_id, previous_operation_id)
         REFERENCES background_operations (process_id, operation_id),
-    CONSTRAINT background_ops_type_ck CHECK (operation_type IN ('diarization')),
     CONSTRAINT background_ops_attempt_ck CHECK (attempt_number > 0),
     CONSTRAINT background_ops_outcome_ck
         CHECK (local_outcome IN ('SUCCEEDED', 'FAILED', 'INTERRUPTED') OR local_outcome IS NULL),

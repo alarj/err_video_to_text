@@ -1,5 +1,29 @@
 # Hiljem lahendamist vajavad probleemid
 
+## 2026-11-19 — kordustöötlus loob tarbetult uue protsessi
+
+- **Probleem:** katkestatud saate nupu „Töötle uuesti” kasutamine loob praegu
+  uue `processes` rea. Sama saade kuvatakse seetõttu avalehel kahe eraldi
+  reana, kuigi tegemist on ühe saate uue töötluskatsega.
+- **Soovitud reegel:** kordustöötlus ei tohi vaikimisi uut protsessi luua.
+  Uus töötluskatse ja uued ORDS-i taustatoimingud tuleb siduda olemasoleva
+  saateprotsessiga. Uue protsessi loomine on lubatud ainult siis, kui selleks
+  on vältimatu tehniline või äriline põhjus; põhjus peab olema enne teostust
+  eraldi kokku lepitud ja dokumenteeritud.
+- **Mõju:** praegune lahendus säilitab ebaõnnestunud katse muutumatu auditina,
+  kuid kasutajaliideses tekivad sama saate dubleerivad read ning protsessi ja
+  saate mõisted lähevad kasutaja jaoks segamini.
+- **Koht koodis:** `backend/app/api/routes.py`, endpoint
+  `POST /api/v1/jobs/{process_id}/retry`.
+- **Võimalik lahendus:** avada katkestatud protsess kontrollitud viisil uuesti
+  ning lisada selle alla uus töötluskatse, uued `background_operations` kirjed
+  ja uued ORDS-i idempotentsusvõtmed. Varasem tegevus- ja veaajalugu peab
+  säilima sama protsessi auditina ning osalised failid ei tohi uue katse
+  sisendiga seguneda.
+- **Leitud:** 2026-11-19, protsessi `#165` kordustöötlusel loodud protsessi
+  `#166` põhjal.
+- **Lahendatud:** Ei — praegune käitumine jääb ajutiselt muutmata.
+
 ## 2026-10-08 — poolitatud naabersegmendi teist osa ei saa uuesti poolitada
 
 - **Probleem:** kandidaadi eelmist või järgmist naabersegmenti saab ühe korra

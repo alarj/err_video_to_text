@@ -14,6 +14,7 @@ from typing import Any, Callable
 
 
 APPLICATION_CODE = "err_video_to_text"
+ASR_JOB_TYPE = "asr"
 DIARIZATION_JOB_TYPE = "diarization"
 REQUEST_ATTEMPTS = 2
 LOGGER = logging.getLogger(__name__)
@@ -99,24 +100,26 @@ class OrdsClient:
         self._token_expires_at = 0.0
         self._token_lock = threading.Lock()
 
-    def register_diarization(
+    def register_job(
         self,
         *,
         operation_id: int,
+        operation_type: str,
         process_id: int,
         idempotency_key: str,
         media_title: str,
         media_published_date: str,
+        previous_job_id: int | None = None,
     ) -> dict[str, Any]:
         result = self._json_request(
             "POST",
             "application/jobs",
             {
                 "application_code": APPLICATION_CODE,
-                "job_type_code": DIARIZATION_JOB_TYPE,
+                "job_type_code": operation_type,
                 "application_job_id": str(operation_id),
                 "idempotency_key": idempotency_key,
-                "previous_job_id": None,
+                "previous_job_id": previous_job_id,
                 "parameters": {
                     "process_id": process_id,
                     "media_title": media_title,
@@ -127,6 +130,26 @@ class OrdsClient:
         if not isinstance(result, dict):
             raise OrdsError("INVALID_RESPONSE", "ORDS registration response is missing")
         return result
+
+    def register_diarization(
+        self,
+        *,
+        operation_id: int,
+        process_id: int,
+        idempotency_key: str,
+        media_title: str,
+        media_published_date: str,
+        previous_job_id: int | None = None,
+    ) -> dict[str, Any]:
+        return self.register_job(
+            operation_id=operation_id,
+            operation_type=DIARIZATION_JOB_TYPE,
+            process_id=process_id,
+            idempotency_key=idempotency_key,
+            media_title=media_title,
+            media_published_date=media_published_date,
+            previous_job_id=previous_job_id,
+        )
 
     def job_status(self, job_id: int) -> dict[str, Any]:
         query = urllib.parse.urlencode({"application_code": APPLICATION_CODE})

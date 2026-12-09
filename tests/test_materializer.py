@@ -104,3 +104,27 @@ def test_materialize_keeps_system_notice_without_speaker_link(tmp_path) -> None:
     assert any(item[1]["segment_type"] == "SYSTEM_NOTICE" for item in segment_inserts)
     notice_db_id = next(item[1]["segment_id"] for item in segment_inserts if item[1]["segment_type"] == "SYSTEM_NOTICE")
     assert all(item[1]["segment_id"] != notice_db_id for item in speaker_inserts)
+
+
+def test_materialize_recognizes_asr_provenance_notice(tmp_path) -> None:
+    _write_json(tmp_path / "transcript.json", {"segments": [{
+        "id": "notice",
+        "start": 1.0,
+        "end": 5.0,
+        "text": (
+            "Saate transkriptsioon on loodud AI abil\n"
+            "TalTechNLP kõnetuvastusmudeliga saate heliribast.\n"
+            "Transkriptsiooni ei ole toimetatud."
+        ),
+    }]})
+    _write_json(tmp_path / "speakers.json", {"segments": [
+        {"start": 1.0, "end": 5.0, "speaker_id": "SPEAKER_00"},
+    ]})
+
+    cursor = _Cursor()
+    materialize(cursor, 1, 2, prepare(tmp_path))
+
+    segment = next(item for item in cursor.statements if "INSERT INTO transcript_segments" in item[0])
+    speaker_inserts = [item for item in cursor.statements if "INSERT INTO transcript_segment_speakers" in item[0]]
+    assert segment[1]["segment_type"] == "SYSTEM_NOTICE"
+    assert speaker_inserts == []

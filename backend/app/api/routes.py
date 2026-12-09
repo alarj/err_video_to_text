@@ -7,14 +7,16 @@ from hashlib import sha256
 import json
 from pathlib import Path
 from functools import lru_cache
+import re
 import uuid
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 
 from app.database.oracle import connection
 from app.schemas import (
     CreateJobRequest,
+    DeleteJobRequest,
     JobResponse,
     ParticipantCreateRequest,
     PartyCreateRequest,
@@ -22,15 +24,55 @@ from app.schemas import (
     ParticipantReviewRequest,
     ResolveRequest,
 )
+from app.auth import AppUser, admin_user, current_user
 from app.services.resolver import resolve
-from app.services.ords import OrdsClient, OrdsError, OrdsSettings
+from app.services.ords import ASR_JOB_TYPE, DIARIZATION_JOB_TYPE, OrdsClient, OrdsError, OrdsSettings
 from app.services.participant_review import select_speaker_samples
+from app.services.materializer import artifact_metadata, insert_activity_artifacts
+from app.services.transcript_input import prepare_err_vtt_input
+from err2text.config import ensure_external_output, settings
 from err2text.errors import PipelineError
 from err2text.sentence_boundary_review.runner import suggest_sentence_split
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(current_user)])
 
 _SECOND_QUANTUM = Decimal("0.001")
+_ERR_DASH_PLAYBACK = re.compile(
+    r"^https://vod\.err\.ee/dash/(vod|etvsaated)/([0-9a-f]{32})/(\d+)/v/manifest\.mpd$",
+    re.IGNORECASE,
+)
+
+
+def _playback_url(canonical_url: str) -> str:
+    """Return a browser-playable sibling without changing stored media identity."""
+    match = _ERR_DASH_PLAYBACK.fullmatch(canonical_url)
+    if match is None:
+        return canonical_url
+    family, vod_id, version = match.groups()
+    return f"https://vod.err.ee/hls/{family.lower()}/{vod_id}/{version}/v/master.m3u8"
+
+
+def _require_process_access(cursor: object, process_id: int, user: AppUser) -> None:
+    cursor.execute(
+        """SELECT 1
+             FROM processes p
+             JOIN sources src ON src.id = p.source_id AND src.end_date IS NULL
+             JOIN media_items m ON m.id = p.media_item_id AND m.end_date IS NULL
+            WHERE p.id = :process_id AND p.end_date IS NULL
+              AND (:is_admin = 1 OR EXISTS (
+                  SELECT 1
+                    FROM transcript_versions tv
+                    JOIN transcript_artifacts ta ON ta.transcript_version_id = tv.id
+                    JOIN artifacts a ON a.id = ta.artifact_id
+                   WHERE (tv.process_id = p.id OR tv.process_id = p.parent_process_id)
+                     AND tv.end_date IS NULL AND ta.end_date IS NULL AND a.end_date IS NULL
+                     AND (a.content_type = 'text/markdown' OR a.artifact_type LIKE '%_MD'
+                          OR a.artifact_type LIKE '%_MARKDOWN')
+              ))""",
+        {"process_id": process_id, "is_admin": 1 if user.is_admin else 0},
+    )
+    if cursor.fetchone() is None:
+        raise HTTPException(status_code=404, detail="Process not found")
 
 
 @lru_cache(maxsize=1)
@@ -183,7 +225,7 @@ def _replace_participant_details(cursor: object, participant_id: int, mapping: o
     )
 
 
-@router.post("/resolve")
+@router.post("/resolve", dependencies=[Depends(admin_user)])
 def resolve_url(request: ResolveRequest) -> dict[str, object]:
     try:
         return resolve(str(request.url))
@@ -193,7 +235,7 @@ def resolve_url(request: ResolveRequest) -> dict[str, object]:
         raise HTTPException(status_code=422, detail={"error": type(exc).__name__, "message": str(exc)}) from exc
 
 
-@router.post("/jobs", response_model=JobResponse, status_code=201)
+@router.post("/jobs", response_model=JobResponse, status_code=201, dependencies=[Depends(admin_user)])
 def create_job(request: CreateJobRequest) -> JobResponse:
     if not request.confirm:
         raise HTTPException(status_code=400, detail="confirm must be true")
@@ -203,8 +245,7 @@ def create_job(request: CreateJobRequest) -> JobResponse:
         raise HTTPException(status_code=400, detail="selected_media.canonical_url is required")
 
     published_at = _parse_date(request.published_date)
-    operation_id: int | None = None
-    idempotency_key: str | None = None
+    registrations: list[dict[str, object]] = []
     with connection() as conn:
         cursor = conn.cursor()
         try:
@@ -213,8 +254,8 @@ def create_job(request: CreateJobRequest) -> JobResponse:
             _insert_assets(cursor, media_id, [*media.assets, *request.assets])
             active_parent = _find_active_process(cursor, media_id)
             finished_parent = None if active_parent else _find_finished_process(cursor, media_id)
-            process_var = cursor.var(int)
             if finished_parent is not None:
+                process_var = cursor.var(int)
                 cursor.execute(
                     """INSERT INTO processes
                        (parent_process_id, source_id, media_item_id, status, started_at, finished_at)
@@ -233,63 +274,299 @@ def create_job(request: CreateJobRequest) -> JobResponse:
                 )
 
             status = "WAITING_FOR_RESULT" if active_parent is not None else "DOWNLOADING"
-            cursor.execute(
-                """INSERT INTO processes
-                   (parent_process_id, source_id, media_item_id, status, started_at)
-                   VALUES (:parent_id, :source_id, :media_id, :status, SYSTIMESTAMP)
-                   RETURNING id INTO :process_id""",
-                {"parent_id": active_parent, "source_id": source_id, "media_id": media_id,
-                 "status": status, "process_id": process_var},
-            )
-            process_id = int(process_var.getvalue()[0])
-            activity_type = "WAITING_FOR_RESULT" if active_parent is not None else "DOWNLOADING"
-            cursor.execute(
-                """INSERT INTO activities (process_id, activity_type, started_at)
-                   VALUES (:process_id, :activity_type, SYSTIMESTAMP)""",
-                {"process_id": process_id, "activity_type": activity_type},
-            )
-            if active_parent is None:
-                operation_id, idempotency_key = _insert_background_operation(cursor, process_id)
+            if active_parent is not None:
+                process_id = _insert_process_with_activity(
+                    cursor, source_id, media_id, status, "WAITING_FOR_RESULT", active_parent
+                )
+            elif media.transcription_mode == "ASR":
+                process_id = _insert_process_with_activity(
+                    cursor, source_id, media_id, "DOWNLOADING", "DOWNLOADING"
+                )
+                asr_operation_id, asr_key = _insert_background_operation(
+                    cursor, process_id, ASR_JOB_TYPE
+                )
+                diarization_operation_id, diarization_key = _insert_background_operation(
+                    cursor,
+                    process_id,
+                    DIARIZATION_JOB_TYPE,
+                    previous_operation_id=asr_operation_id,
+                )
+                registrations = [
+                    {
+                        "operation_id": asr_operation_id,
+                        "operation_type": ASR_JOB_TYPE,
+                        "process_id": process_id,
+                        "idempotency_key": asr_key,
+                    },
+                    {
+                        "operation_id": diarization_operation_id,
+                        "operation_type": DIARIZATION_JOB_TYPE,
+                        "process_id": process_id,
+                        "idempotency_key": diarization_key,
+                    },
+                ]
+            else:
+                process_id = _insert_process_with_activity(
+                    cursor, source_id, media_id, "DOWNLOADING", "DOWNLOADING"
+                )
+                operation_id, idempotency_key = _insert_background_operation(
+                    cursor, process_id, DIARIZATION_JOB_TYPE
+                )
+                registrations = [{
+                    "operation_id": operation_id,
+                    "operation_type": DIARIZATION_JOB_TYPE,
+                    "process_id": process_id,
+                    "idempotency_key": idempotency_key,
+                }]
             conn.commit()
         except Exception:
             conn.rollback()
             raise
 
-    if operation_id is None or idempotency_key is None:
+    if not registrations:
         return JobResponse(id=process_id, status=status)
+
+    if media.transcription_mode == "VTT":
+        try:
+            config = settings()
+            output_dir = ensure_external_output(
+                config.runtime_root / "outputs" / f"process-{process_id}", config
+            )
+            input_paths = prepare_err_vtt_input(
+                output_dir,
+                source_url=source_url,
+                selected_media=media.model_dump(mode="json"),
+                assets=[*media.assets, *request.assets],
+            )
+            _register_process_input_artifacts(process_id, input_paths)
+        except Exception as exc:
+            code = exc.code.name if isinstance(exc, PipelineError) else type(exc).__name__
+            message = str(exc)
+            _set_registration_error(int(registrations[0]["operation_id"]), code, message)
+            _cancel_retry_after_registration_error(process_id, code, message)
+            return JobResponse(
+                id=process_id,
+                status="CANCELLED",
+                queue_status="REGISTRATION_ERROR",
+                error_message=message,
+            )
 
     if published_at is None:  # Guard for type narrowing; new root jobs require it above.
         raise RuntimeError("New diarization operation has no published date")
     media_title = f"{published_at.date().isoformat()} — {media.title or request.title or 'ERR media'}"
     media_published_date = _utc_iso(published_at) or published_at.date().isoformat()
-    try:
-        registered = _ords_client().register_diarization(
-            operation_id=operation_id,
-            process_id=process_id,
-            idempotency_key=idempotency_key,
-            media_title=media_title,
-            media_published_date=media_published_date,
-        )
-        ords_job_id = int(registered["job_id"])
-        _set_operation_registered(operation_id, ords_job_id)
-        return JobResponse(
-            id=process_id,
-            status=status,
-            queue_status=str(registered.get("status") or "QUEUED"),
-        )
-    except (OrdsError, KeyError, TypeError, ValueError) as exc:
-        code = exc.code if isinstance(exc, OrdsError) else "INVALID_ORDS_RESPONSE"
-        _set_registration_error(operation_id, code, str(exc))
-        return JobResponse(
-            id=process_id,
-            status=status,
-            queue_status="REGISTRATION_ERROR",
-            error_message=str(exc),
-        )
+    previous_job_id: int | None = None
+    for index, registration in enumerate(registrations):
+        operation_id = int(registration["operation_id"])
+        try:
+            registered = _ords_client().register_job(
+                operation_id=operation_id,
+                operation_type=str(registration["operation_type"]),
+                process_id=int(registration["process_id"]),
+                idempotency_key=str(registration["idempotency_key"]),
+                media_title=media_title,
+                media_published_date=media_published_date,
+                previous_job_id=previous_job_id,
+            )
+            previous_job_id = int(registered["job_id"])
+            _set_operation_registered(operation_id, previous_job_id)
+        except (OrdsError, KeyError, TypeError, ValueError) as exc:
+            code = exc.code if isinstance(exc, OrdsError) else "INVALID_ORDS_RESPONSE"
+            _set_registration_error(operation_id, code, str(exc))
+            for pending in registrations[index + 1:]:
+                _set_registration_error(
+                    int(pending["operation_id"]),
+                    "PREVIOUS_JOB_NOT_REGISTERED",
+                    f"{registration['operation_type']} job registration failed",
+                )
+            return JobResponse(
+                id=process_id,
+                status=status,
+                queue_status="REGISTRATION_ERROR",
+                error_message=str(exc),
+            )
+    return JobResponse(id=process_id, status=status, queue_status="QUEUED")
+
+
+@router.post("/jobs/{job_id}/retry", response_model=JobResponse, status_code=201, dependencies=[Depends(admin_user)])
+def retry_job(job_id: int) -> JobResponse:
+    registrations: list[dict[str, object]] = []
+    with connection() as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                """SELECT status, source_id, media_item_id
+                     FROM processes
+                    WHERE id = :process_id AND end_date IS NULL
+                      FOR UPDATE""",
+                {"process_id": job_id},
+            )
+            process = cursor.fetchone()
+            if process is None:
+                raise HTTPException(status_code=404, detail="Process not found")
+            if str(process[0]) != "CANCELLED":
+                raise HTTPException(status_code=409, detail="Only cancelled jobs can be processed again")
+
+            source_id, media_id = int(process[1]), int(process[2])
+            active_process = _find_active_process(cursor, media_id)
+            if active_process is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Media already has active process {active_process}",
+                )
+            cursor.execute(
+                """SELECT src.published_date, NVL(src.title, m.title), src.url,
+                          m.canonical_url, m.external_id, m.duration_second,
+                          m.media_type, m.title,
+                          (SELECT ma.url FROM media_assets ma
+                            WHERE ma.media_item_id = m.id
+                              AND ma.asset_type = 'VTT' AND ma.end_date IS NULL
+                            ORDER BY ma.id DESC FETCH FIRST 1 ROW ONLY)
+                     FROM sources src
+                     JOIN media_items m ON m.id = :media_id AND m.end_date IS NULL
+                    WHERE src.id = :source_id AND src.end_date IS NULL""",
+                {"source_id": source_id, "media_id": media_id},
+            )
+            metadata = cursor.fetchone()
+            if metadata is None:
+                raise HTTPException(status_code=409, detail="Job source or media is no longer available")
+            published_at, title, source_url = metadata[:3]
+            vtt_url = str(metadata[8]) if metadata[8] is not None else None
+            if published_at is None:
+                raise HTTPException(status_code=422, detail="published_date is required for ORDS queue display")
+
+            process_var = cursor.var(int)
+            cursor.execute(
+                """INSERT INTO processes
+                       (source_id, media_item_id, status, started_at)
+                   VALUES (:source_id, :media_id, 'DOWNLOADING', SYSTIMESTAMP)
+                   RETURNING id INTO :process_id""",
+                {
+                    "source_id": source_id,
+                    "media_id": media_id,
+                    "process_id": process_var,
+                },
+            )
+            retry_process_id = int(process_var.getvalue()[0])
+            cursor.execute(
+                """INSERT INTO activities (process_id, activity_type, started_at)
+                   VALUES (:process_id, 'DOWNLOADING', SYSTIMESTAMP)""",
+                {"process_id": retry_process_id},
+            )
+            if vtt_url:
+                operation_id, idempotency_key = _insert_background_operation(
+                    cursor, retry_process_id, DIARIZATION_JOB_TYPE
+                )
+                registrations = [{
+                    "operation_id": operation_id,
+                    "operation_type": DIARIZATION_JOB_TYPE,
+                    "process_id": retry_process_id,
+                    "idempotency_key": idempotency_key,
+                }]
+            else:
+                asr_operation_id, asr_key = _insert_background_operation(
+                    cursor, retry_process_id, ASR_JOB_TYPE
+                )
+                diarization_operation_id, diarization_key = _insert_background_operation(
+                    cursor,
+                    retry_process_id,
+                    DIARIZATION_JOB_TYPE,
+                    previous_operation_id=asr_operation_id,
+                )
+                registrations = [
+                    {
+                        "operation_id": asr_operation_id,
+                        "operation_type": ASR_JOB_TYPE,
+                        "process_id": retry_process_id,
+                        "idempotency_key": asr_key,
+                    },
+                    {
+                        "operation_id": diarization_operation_id,
+                        "operation_type": DIARIZATION_JOB_TYPE,
+                        "process_id": retry_process_id,
+                        "idempotency_key": diarization_key,
+                    },
+                ]
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    if vtt_url:
+        try:
+            config = settings()
+            output_dir = ensure_external_output(
+                config.runtime_root / "outputs" / f"process-{retry_process_id}", config
+            )
+            input_paths = prepare_err_vtt_input(
+                output_dir,
+                source_url=str(source_url),
+                selected_media={
+                    "index": 1,
+                    "title": str(metadata[7]) if metadata[7] is not None else None,
+                    "canonical_url": str(metadata[3]),
+                    "vod_id": str(metadata[4]) if metadata[4] is not None else None,
+                    "duration_seconds": float(metadata[5]) if metadata[5] is not None else None,
+                    "media_type": str(metadata[6]) if metadata[6] is not None else None,
+                    "assets": [{"asset_type": "VTT", "url": vtt_url}],
+                    "transcription_mode": "VTT",
+                },
+                assets=[{"asset_type": "VTT", "url": vtt_url}],
+            )
+            _register_process_input_artifacts(retry_process_id, input_paths)
+        except Exception as exc:
+            code = exc.code.name if isinstance(exc, PipelineError) else type(exc).__name__
+            message = str(exc)
+            _set_registration_error(int(registrations[0]["operation_id"]), code, message)
+            _cancel_retry_after_registration_error(retry_process_id, code, message)
+            return JobResponse(
+                id=retry_process_id,
+                status="CANCELLED",
+                queue_status="REGISTRATION_ERROR",
+                error_message=message,
+            )
+
+    media_title = f"{published_at.date().isoformat()} — {title or 'ERR media'}"
+    media_published_date = _utc_iso(published_at) or published_at.date().isoformat()
+    previous_job_id: int | None = None
+    for index, registration in enumerate(registrations):
+        operation_id = int(registration["operation_id"])
+        try:
+            registered = _ords_client().register_job(
+                operation_id=operation_id,
+                operation_type=str(registration["operation_type"]),
+                process_id=retry_process_id,
+                idempotency_key=str(registration["idempotency_key"]),
+                media_title=media_title,
+                media_published_date=media_published_date,
+                previous_job_id=previous_job_id,
+            )
+            previous_job_id = int(registered["job_id"])
+            _set_operation_registered(operation_id, previous_job_id)
+        except (OrdsError, KeyError, TypeError, ValueError) as exc:
+            code = exc.code if isinstance(exc, OrdsError) else "INVALID_ORDS_RESPONSE"
+            _set_registration_error(operation_id, code, str(exc))
+            for pending in registrations[index + 1:]:
+                _set_registration_error(
+                    int(pending["operation_id"]),
+                    "PREVIOUS_JOB_NOT_REGISTERED",
+                    f"{registration['operation_type']} job registration failed",
+                )
+            _cancel_retry_after_registration_error(retry_process_id, code, str(exc))
+            return JobResponse(
+                id=retry_process_id,
+                status="CANCELLED",
+                queue_status="REGISTRATION_ERROR",
+                error_message=str(exc),
+            )
+    return JobResponse(id=retry_process_id, status="DOWNLOADING", queue_status="QUEUED")
 
 
 @router.get("/jobs")
-def list_jobs(limit: int = Query(default=200, ge=1, le=200)) -> list[dict[str, object]]:
+def list_jobs(
+    limit: int = Query(default=200, ge=1, le=200),
+    user: AppUser = Depends(current_user),
+) -> list[dict[str, object]]:
     with connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
@@ -302,13 +579,49 @@ def list_jobs(limit: int = Query(default=200, ge=1, le=200)) -> list[dict[str, o
                        WHERE bo.process_id = p.id AND bo.end_date IS NULL
                          AND bo.registration_error_message IS NOT NULL
                        ORDER BY bo.operation_id DESC FETCH FIRST 1 ROW ONLY))
+                     , CASE WHEN EXISTS (
+                         SELECT 1
+                           FROM transcript_versions tv
+                           JOIN transcript_artifacts ta ON ta.transcript_version_id = tv.id
+                           JOIN artifacts a ON a.id = ta.artifact_id
+                          WHERE (tv.process_id = p.id OR tv.process_id = p.parent_process_id)
+                            AND tv.end_date IS NULL AND ta.end_date IS NULL AND a.end_date IS NULL
+                            AND (a.content_type = 'text/markdown' OR a.artifact_type LIKE '%_MD'
+                                 OR a.artifact_type LIKE '%_MARKDOWN')
+                       ) THEN 1 ELSE 0 END
                  FROM processes p
                  JOIN sources src ON src.id = p.source_id
                  JOIN media_items m ON m.id = p.media_item_id
                 WHERE p.end_date IS NULL AND src.end_date IS NULL AND m.end_date IS NULL
-                ORDER BY p.created DESC, p.id DESC
+                  AND NOT (
+                      EXISTS (
+                          SELECT 1 FROM background_operations bo_asr
+                           WHERE bo_asr.process_id = p.id
+                             AND bo_asr.operation_type = 'asr'
+                             AND bo_asr.end_date IS NULL
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM background_operations bo_diar
+                           WHERE bo_diar.process_id = p.id
+                             AND bo_diar.operation_type = 'diarization'
+                             AND bo_diar.end_date IS NULL
+                      )
+                  )
+                  AND (:is_admin = 1 OR EXISTS (
+                      SELECT 1
+                        FROM transcript_versions tv_user
+                        JOIN transcript_artifacts ta_user ON ta_user.transcript_version_id = tv_user.id
+                        JOIN artifacts a_user ON a_user.id = ta_user.artifact_id
+                       WHERE (tv_user.process_id = p.id OR tv_user.process_id = p.parent_process_id)
+                         AND tv_user.end_date IS NULL AND ta_user.end_date IS NULL
+                         AND a_user.end_date IS NULL
+                         AND (a_user.content_type = 'text/markdown'
+                              OR a_user.artifact_type LIKE '%_MD'
+                              OR a_user.artifact_type LIKE '%_MARKDOWN')
+                  ))
+                ORDER BY src.published_date DESC NULLS LAST, p.created DESC, p.id DESC
                 FETCH FIRST :limit ROWS ONLY""",
-            {"limit": limit},
+            {"limit": limit, "is_admin": 1 if user.is_admin else 0},
         )
         rows = cursor.fetchall()
         if not rows:
@@ -417,16 +730,22 @@ def list_jobs(limit: int = Query(default=200, ge=1, le=200)) -> list[dict[str, o
                 "assigned_names": assigned_names.get(process_id, []),
             }
             result.append(summary)
-    return _with_ords_operation_statuses(result)
+    result = _with_ords_operation_statuses(result)
+    if not user.is_admin:
+        for summary in result:
+            summary.pop("background_operation", None)
+            summary.pop("review", None)
+            summary.pop("participants", None)
+    return result
 
 
-@router.get("/queue-status")
+@router.get("/queue-status", dependencies=[Depends(admin_user)])
 def get_queue_status() -> dict[str, str]:
     """Compatibility endpoint; ORDS is the only queue authority in MVP3."""
     return {"authority": "ORDS"}
 
 
-@router.get("/participants")
+@router.get("/participants", dependencies=[Depends(admin_user)])
 def search_participants(query: str = Query(default="", max_length=200), limit: int = Query(default=50, ge=1, le=100)) -> list[dict[str, object]]:
     with connection() as conn:
         cursor = conn.cursor()
@@ -457,7 +776,7 @@ def search_participants(query: str = Query(default="", max_length=200), limit: i
         ]
 
 
-@router.get("/participants/{participant_id}")
+@router.get("/participants/{participant_id}", dependencies=[Depends(admin_user)])
 def get_participant(participant_id: int) -> dict[str, object]:
     with connection() as conn:
         cursor = conn.cursor()
@@ -474,7 +793,7 @@ def get_participant(participant_id: int) -> dict[str, object]:
     return _participant_response(row)
 
 
-@router.post("/participants", status_code=201)
+@router.post("/participants", status_code=201, dependencies=[Depends(admin_user)])
 def create_participant(request: ParticipantCreateRequest) -> dict[str, object]:
     name = request.name.strip()
     if not name:
@@ -537,7 +856,7 @@ def create_participant(request: ParticipantCreateRequest) -> dict[str, object]:
             raise
 
 
-@router.get("/parties")
+@router.get("/parties", dependencies=[Depends(admin_user)])
 def list_parties(query: str = Query(default="", max_length=200), limit: int = Query(default=100, ge=1, le=200)) -> list[dict[str, object]]:
     with connection() as conn:
         cursor = conn.cursor()
@@ -553,7 +872,7 @@ def list_parties(query: str = Query(default="", max_length=200), limit: int = Qu
         return [{"id": row[0], "name": row[1], "short_name": row[2]} for row in cursor.fetchall()]
 
 
-@router.post("/parties", status_code=201)
+@router.post("/parties", status_code=201, dependencies=[Depends(admin_user)])
 def create_party(request: PartyCreateRequest) -> dict[str, object]:
     name = request.name.strip()
     if not name:
@@ -587,9 +906,10 @@ def create_party(request: PartyCreateRequest) -> dict[str, object]:
 
 
 @router.get("/jobs/{job_id}")
-def get_job(job_id: int) -> dict[str, object]:
+def get_job(job_id: int, user: AppUser = Depends(current_user)) -> dict[str, object]:
     with connection() as conn:
         cursor = conn.cursor()
+        _require_process_access(cursor, job_id, user)
         cursor.execute(
             """SELECT p.id, p.status, src.url, p.finished_at,
                       src.source_type, src.title, src.description, src.published_date,
@@ -635,7 +955,7 @@ def get_job(job_id: int) -> dict[str, object]:
     return _with_ords_operation_statuses([result])[0]
 
 
-@router.get("/jobs/{job_id}/events")
+@router.get("/jobs/{job_id}/events", dependencies=[Depends(admin_user)])
 def get_job_events(job_id: int) -> list[dict[str, object]]:
     with connection() as conn:
         cursor = conn.cursor()
@@ -702,6 +1022,7 @@ def get_job_events(job_id: int) -> list[dict[str, object]]:
     operation_events = [{
         "id": operation["operation_id"],
         "operation_type": operation["operation_type"],
+        "event_type": str(operation["operation_type"]).upper(),
         "status": operation["status"],
         "event_at": operation["local_started_at"] or operation["registered_at"] or operation["created_at"],
         "finished_at": operation["local_completed_at"],
@@ -712,10 +1033,10 @@ def get_job_events(job_id: int) -> list[dict[str, object]]:
 
 
 @router.get("/jobs/{job_id}/artifacts")
-def get_job_artifacts(job_id: int) -> list[dict[str, object]]:
+def get_job_artifacts(job_id: int, user: AppUser = Depends(current_user)) -> list[dict[str, object]]:
     with connection() as conn:
         cursor = conn.cursor()
-        _require_process(cursor, job_id)
+        _require_process_access(cursor, job_id, user)
         cursor.execute(
             """SELECT tv.id
                  FROM transcript_versions tv
@@ -727,25 +1048,166 @@ def get_job_artifacts(job_id: int) -> list[dict[str, object]]:
             {"process_id": job_id},
         )
         reviewed = cursor.fetchone()
-    if reviewed is not None:
+    if user.is_admin and reviewed is not None:
         _regenerate_reviewed_artifacts(job_id, int(reviewed[0]))
     with connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            """SELECT DISTINCT a.id, a.artifact_type, a.path, a.content_type, a.size_byte, a.sha256
+            """SELECT a.id, a.artifact_type, a.path, a.content_type, a.size_byte, a.sha256,
+                               tv.version_number, tv.id
                  FROM processes p
                  JOIN transcript_versions tv ON tv.process_id = p.id OR tv.process_id = p.parent_process_id
                  JOIN transcript_artifacts ta ON ta.transcript_version_id = tv.id
                  JOIN artifacts a ON a.id = ta.artifact_id
-                WHERE p.id = :process_id AND a.end_date IS NULL
+                WHERE p.id = :process_id AND p.end_date IS NULL AND a.end_date IS NULL
                   AND tv.end_date IS NULL AND ta.end_date IS NULL
-                ORDER BY a.id""",
+                  AND (:is_admin = 1 OR (a.content_type = 'text/markdown'
+                       OR a.artifact_type LIKE '%_MD' OR a.artifact_type LIKE '%_MARKDOWN'))
+                ORDER BY CASE WHEN tv.process_id = p.id THEN 0 ELSE 1 END,
+                         tv.version_number DESC, tv.id DESC, a.id DESC""",
+            {"process_id": job_id, "is_admin": 1 if user.is_admin else 0},
+        )
+        rows = cursor.fetchall()
+        if not user.is_admin and rows:
+            latest_version_id = int(rows[0][7])
+            rows = [row for row in rows if int(row[7]) == latest_version_id]
+        return [_artifact(row[:6]) for row in rows]
+
+
+@router.get("/jobs/{job_id}/transcript-versions")
+def get_transcript_versions(job_id: int, user: AppUser = Depends(current_user)) -> dict[str, object]:
+    """Return transcript versions and the direct ERR/Jupiter media stream."""
+    with connection() as conn:
+        cursor = conn.cursor()
+        _require_process_access(cursor, job_id, user)
+        cursor.execute(
+            """SELECT m.canonical_url, p.parent_process_id
+                 FROM processes p
+                 JOIN media_items m ON m.id = p.media_item_id
+                WHERE p.id = :process_id AND p.end_date IS NULL
+                  AND m.end_date IS NULL""",
             {"process_id": job_id},
         )
-        return [_artifact(row) for row in cursor.fetchall()]
+        process = cursor.fetchone()
+        if process is None:
+            raise HTTPException(status_code=404, detail="Process not found")
+        cursor.execute(
+            """SELECT tv.id, tv.version_number, tv.version_type, tv.status, a.id
+                 FROM transcript_versions tv
+                 JOIN processes p ON p.id = :process_id
+                 JOIN transcript_artifacts ta ON ta.transcript_version_id = tv.id
+                 JOIN artifacts a ON a.id = ta.artifact_id
+                WHERE (tv.process_id = p.id OR tv.process_id = p.parent_process_id)
+                  AND tv.end_date IS NULL AND ta.end_date IS NULL AND a.end_date IS NULL
+                  AND (a.content_type = 'text/markdown' OR a.artifact_type LIKE '%_MD'
+                       OR a.artifact_type LIKE '%_MARKDOWN')
+                ORDER BY CASE WHEN tv.process_id = p.id THEN 0 ELSE 1 END,
+                         tv.version_number DESC, tv.id DESC, a.id DESC""",
+            {"process_id": job_id},
+        )
+        versions_by_id: dict[int, dict[str, object]] = {}
+        for row in cursor.fetchall():
+            version_id = int(row[0])
+            versions_by_id.setdefault(version_id, {
+                "id": version_id, "version_number": int(row[1]),
+                "version_type": str(row[2]), "status": str(row[3]),
+                "artifact_id": int(row[4]),
+            })
+        versions = list(versions_by_id.values())
+        if not user.is_admin:
+            versions = versions[:1]
+    if not versions:
+        raise HTTPException(status_code=409, detail="No transcript version available")
+    return {"media_url": _playback_url(str(process[0])), "versions": versions, "default_version_id": versions[0]["id"]}
 
 
-@router.get("/jobs/{job_id}/review")
+@router.get("/jobs/{job_id}/transcript-versions/{version_id}")
+def get_transcript_version(
+    job_id: int,
+    version_id: int,
+    user: AppUser = Depends(current_user),
+) -> dict[str, object]:
+    with connection() as conn:
+        cursor = conn.cursor()
+        _require_process_access(cursor, job_id, user)
+        if not user.is_admin:
+            cursor.execute(
+                """SELECT tv.id
+                     FROM transcript_versions tv
+                     JOIN processes p ON p.id = :process_id
+                    WHERE (tv.process_id = p.id OR tv.process_id = p.parent_process_id)
+                      AND tv.end_date IS NULL
+                      AND EXISTS (
+                          SELECT 1 FROM transcript_artifacts ta
+                          JOIN artifacts a ON a.id = ta.artifact_id
+                         WHERE ta.transcript_version_id = tv.id
+                           AND ta.end_date IS NULL AND a.end_date IS NULL
+                           AND (a.content_type = 'text/markdown' OR a.artifact_type LIKE '%_MD'
+                                OR a.artifact_type LIKE '%_MARKDOWN')
+                      )
+                    ORDER BY CASE WHEN tv.process_id = p.id THEN 0 ELSE 1 END,
+                             tv.version_number DESC, tv.id DESC
+                    FETCH FIRST 1 ROW ONLY""",
+                {"process_id": job_id},
+            )
+            latest = cursor.fetchone()
+            if latest is None or int(latest[0]) != version_id:
+                raise HTTPException(status_code=404, detail="Transcript version not found")
+        cursor.execute(
+            """SELECT tv.id, tv.version_number, tv.version_type, tv.status
+                 FROM transcript_versions tv
+                 JOIN processes p ON p.id = :process_id
+                WHERE tv.id = :version_id AND tv.end_date IS NULL
+                  AND (tv.process_id = p.id OR tv.process_id = p.parent_process_id)""",
+            {"version_id": version_id, "process_id": job_id},
+        )
+        version = cursor.fetchone()
+        if version is None:
+            raise HTTPException(status_code=404, detail="Transcript version not found")
+        cursor.execute(
+            """SELECT id, segment_number, start_second, end_second, text
+                 FROM transcript_segments
+                WHERE transcript_version_id = :version_id AND end_date IS NULL
+                ORDER BY segment_number, id""",
+            {"version_id": version_id},
+        )
+        segments = [
+            {
+                "id": int(row[0]), "segment_number": int(row[1]),
+                "start_second": float(row[2]), "end_second": float(row[3]),
+                "text": str(row[4] or ""), "speakers": [],
+            }
+            for row in cursor.fetchall()
+        ]
+        segment_by_id = {item["id"]: item for item in segments}
+        cursor.execute(
+            """SELECT ss.transcript_segment_id, tp.speaker_label, p.name,
+                      ss.start_second, ss.end_second
+                 FROM transcript_segment_speakers ss
+                 JOIN transcript_participants tp ON tp.id = ss.transcript_participant_id
+                 LEFT JOIN participants_v p ON p.id = tp.participant_id
+                WHERE tp.transcript_version_id = :version_id
+                  AND ss.end_date IS NULL AND tp.end_date IS NULL
+                ORDER BY ss.transcript_segment_id, ss.start_second, ss.id""",
+            {"version_id": version_id},
+        )
+        for row in cursor.fetchall():
+            segment = segment_by_id.get(int(row[0]))
+            if segment is not None:
+                segment["speakers"].append({
+                    "speaker_label": str(row[1]),
+                    "participant_name": str(row[2]) if row[2] is not None else None,
+                    "start_second": float(row[3]),
+                    "end_second": float(row[4]),
+                })
+    return {
+        "id": int(version[0]), "version_number": int(version[1]),
+        "version_type": str(version[2]), "status": str(version[3]),
+        "segments": segments,
+    }
+
+
+@router.get("/jobs/{job_id}/review", dependencies=[Depends(admin_user)])
 def get_review(job_id: int) -> dict[str, object]:
     """Return the current reviewed transcript and its candidate context."""
     with connection() as conn:
@@ -900,7 +1362,7 @@ def get_review(job_id: int) -> dict[str, object]:
             previous_segment = segment_by_id.get(previous_id) if previous_id is not None else None
             next_segment = segment_by_id.get(next_id) if next_id is not None else None
             proposal = None
-            if row[2] == "SPEAKER_BOUNDARY":
+            if row[2] in {"SPEAKER_BOUNDARY", "SPEAKER_ATTRIBUTION_CONFLICT", "MULTI_SPEAKER_SEGMENT"}:
                 proposal = suggest_sentence_split(
                     str(segment.get("text") or ""),
                     float(segment["start_second"]),
@@ -930,6 +1392,7 @@ def get_review(job_id: int) -> dict[str, object]:
                 "next": next_segment,
                 "proposed_boundary_second": proposal.get("boundary_second") if proposal else None,
                 "proposed_split_at": proposal.get("split_at") if proposal else None,
+                "proposed_text": proposal.get("text") if proposal else None,
                 "proposed_left_speaker": proposal.get("from_transcript_participant_id") if proposal else None,
                 "proposed_right_speaker": proposal.get("to_transcript_participant_id") if proposal else None,
             })
@@ -946,14 +1409,14 @@ def get_review(job_id: int) -> dict[str, object]:
             "process": {"id": int(process[0]), "status": process[1]},
             "version": {"id": version_id, "version_type": version[1], "version_number": int(version[2]), "status": version[3]},
             "versions": [{"id": int(row[0]), "version_type": row[1], "version_number": int(row[2]), "status": row[3]} for row in versions],
-            "media": {"url": process[5], "media_type": process[6], "duration_second": float(process[7]) if process[7] is not None else None, "assets": assets},
+            "media": {"url": _playback_url(str(process[5])), "media_type": process[6], "duration_second": float(process[7]) if process[7] is not None else None, "assets": assets},
             "segments": segments,
             "candidates": candidates,
             "progress": {"total": len(candidates), "pending": pending, "resolved": len(candidates) - pending},
         }
 
 
-@router.put("/jobs/{job_id}/review-draft")
+@router.put("/jobs/{job_id}/review-draft", dependencies=[Depends(admin_user)])
 def save_review_candidate(job_id: int, request: ReviewCandidateRequest) -> dict[str, object]:
     with connection() as conn:
         cursor = conn.cursor()
@@ -1549,7 +2012,7 @@ def save_review_candidate(job_id: int, request: ReviewCandidateRequest) -> dict[
             "artifacts_regenerated": regenerated}
 
 
-@router.api_route("/jobs/{job_id}/participant-review", methods=["GET", "PUT"])
+@router.api_route("/jobs/{job_id}/participant-review", methods=["GET", "PUT"], dependencies=[Depends(admin_user)])
 async def get_participant_review(request: Request, job_id: int) -> dict[str, object]:
     """Return the automatic draft and evidence needed to assign speakers."""
     if request.method == "PUT":
@@ -1647,7 +2110,7 @@ async def get_participant_review(request: Request, job_id: int) -> dict[str, obj
             "media": {
                 "title": version[2],
                 "media_type": version[3],
-                "url": version[4],
+                "url": _playback_url(str(version[4])),
             },
             "speakers": [
                 {
@@ -1969,7 +2432,7 @@ def save_participant_review(job_id: int, request: ParticipantReviewRequest) -> d
     }
 
 
-@router.post("/jobs/{job_id}/finalize")
+@router.post("/jobs/{job_id}/finalize", dependencies=[Depends(admin_user)])
 def finalize_job(job_id: int) -> dict[str, object]:
     """Create the immutable FINAL version from the current reviewed draft."""
     created_paths: list[Path] = []
@@ -2128,23 +2591,116 @@ def finalize_job(job_id: int) -> dict[str, object]:
             raise
 
 
-@router.get("/jobs/{job_id}/artifacts/{artifact_id}")
-def download_job_artifact(job_id: int, artifact_id: int):
+@router.post("/jobs/{job_id}/delete", dependencies=[Depends(admin_user)])
+def delete_job(job_id: int, request: DeleteJobRequest) -> dict[str, object]:
+    if not request.confirm:
+        raise HTTPException(status_code=400, detail="confirm must be true")
+
     with connection() as conn:
         cursor = conn.cursor()
         cursor.execute(
-            """SELECT DISTINCT a.path, a.content_type
+            """SELECT bo.ords_job_id
+                 FROM processes p
+                 LEFT JOIN background_operations bo
+                   ON bo.operation_id = (
+                       SELECT MAX(bo2.operation_id)
+                         FROM background_operations bo2
+                        WHERE bo2.process_id = p.id AND bo2.end_date IS NULL
+                   )
+                WHERE p.id = :process_id AND p.end_date IS NULL""",
+            {"process_id": job_id},
+        )
+        row = cursor.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Process not found")
+    if row[0] is not None:
+        try:
+            queue_status = str(_ords_client().job_status(int(row[0])).get("status") or "UNKNOWN").upper()
+        except OrdsError as exc:
+            raise HTTPException(status_code=503, detail="Queue status is temporarily unavailable") from exc
+        if queue_status in {"CLAIMED", "RUNNING"}:
+            raise HTTPException(status_code=409, detail="A background process is currently running")
+
+    with connection() as conn:
+        cursor = conn.cursor()
+        try:
+            cursor.execute(
+                """SELECT id FROM processes
+                    WHERE id = :process_id AND end_date IS NULL
+                    FOR UPDATE""",
+                {"process_id": job_id},
+            )
+            if cursor.fetchone() is None:
+                raise HTTPException(status_code=404, detail="Process not found")
+            cursor.execute(
+                """SELECT 1 FROM background_operations
+                    WHERE process_id = :process_id AND end_date IS NULL
+                      AND local_started_at IS NOT NULL AND local_completed_at IS NULL
+                    FETCH FIRST 1 ROW ONLY""",
+                {"process_id": job_id},
+            )
+            if cursor.fetchone() is not None:
+                raise HTTPException(status_code=409, detail="A background process is currently running")
+            cursor.execute(
+                """UPDATE processes
+                      SET end_date = SYSDATE, last_updated = SYSTIMESTAMP
+                    WHERE id = :process_id AND end_date IS NULL""",
+                {"process_id": job_id},
+            )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return {"id": job_id, "deleted": True}
+
+
+@router.get("/jobs/{job_id}/artifacts/{artifact_id}")
+def download_job_artifact(
+    job_id: int,
+    artifact_id: int,
+    user: AppUser = Depends(current_user),
+):
+    with connection() as conn:
+        cursor = conn.cursor()
+        _require_process_access(cursor, job_id, user)
+        cursor.execute(
+            """SELECT DISTINCT a.path, a.content_type, tv.id, tv.version_number,
+                               a.artifact_type
                  FROM processes p
                  JOIN transcript_versions tv ON tv.process_id = p.id OR tv.process_id = p.parent_process_id
                  JOIN transcript_artifacts ta ON ta.transcript_version_id = tv.id
                  JOIN artifacts a ON a.id = ta.artifact_id
-                WHERE p.id = :process_id AND a.id = :artifact_id
+                WHERE p.id = :process_id AND p.end_date IS NULL AND a.id = :artifact_id
                   AND a.end_date IS NULL AND tv.end_date IS NULL AND ta.end_date IS NULL""",
             {"process_id": job_id, "artifact_id": artifact_id},
         )
         row = cursor.fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Artifact not found")
+        if not user.is_admin:
+            is_markdown = str(row[1]) == "text/markdown" or str(row[4]).endswith(("_MD", "_MARKDOWN"))
+            cursor.execute(
+                """SELECT tv.id
+                     FROM transcript_versions tv
+                     JOIN processes p ON p.id = :process_id
+                    WHERE (tv.process_id = p.id OR tv.process_id = p.parent_process_id)
+                      AND tv.end_date IS NULL
+                      AND EXISTS (
+                          SELECT 1 FROM transcript_artifacts ta
+                          JOIN artifacts a ON a.id = ta.artifact_id
+                         WHERE ta.transcript_version_id = tv.id AND ta.end_date IS NULL
+                           AND a.end_date IS NULL
+                           AND (a.content_type = 'text/markdown' OR a.artifact_type LIKE '%_MD'
+                                OR a.artifact_type LIKE '%_MARKDOWN')
+                      )
+                    ORDER BY CASE WHEN tv.process_id = p.id THEN 0 ELSE 1 END,
+                             tv.version_number DESC, tv.id DESC
+                    FETCH FIRST 1 ROW ONLY""",
+                {"process_id": job_id},
+            )
+            latest = cursor.fetchone()
+            if not is_markdown or latest is None or int(row[2]) != int(latest[0]):
+                raise HTTPException(status_code=404, detail="Artifact not found")
         path = Path(str(row[0])).resolve()
         if not path.is_file():
             raise HTTPException(status_code=404, detail="Artifact file is not available")
@@ -2157,6 +2713,7 @@ def _job_summary(row) -> dict[str, object]:
         "id": row[0], "status": row[1], "submitted_at": _utc_iso(row[2]),
         "submitted_url": row[3], "title": row[4],
         "published_date": _utc_iso(row[5]), "error_message": row[6],
+        "has_transcript": bool(row[7]),
     }
 
 
@@ -2168,18 +2725,19 @@ def _latest_background_operations(cursor, process_ids: list[int]) -> dict[int, d
     cursor.execute(
         f"""SELECT operation_id, process_id, operation_type, attempt_number, ords_job_id,
                           local_outcome, registration_error_message
-                     FROM (
-                         SELECT bo.operation_id, bo.process_id, bo.operation_type, bo.attempt_number,
-                                bo.ords_job_id, bo.local_outcome, bo.registration_error_message,
-                                ROW_NUMBER() OVER (
-                                    PARTITION BY bo.process_id ORDER BY bo.operation_id DESC
-                                ) AS operation_rank
-                           FROM background_operations bo
-                          WHERE bo.process_id IN ({placeholders}) AND bo.end_date IS NULL
-                     )
-                    WHERE operation_rank = 1""",
+                     FROM background_operations
+                    WHERE process_id IN ({placeholders}) AND end_date IS NULL
+                    ORDER BY process_id, operation_id""",
         binds,
     )
+    operations_by_process: dict[int, list[tuple]] = defaultdict(list)
+    for row in cursor.fetchall():
+        operations_by_process[int(row[1])].append(row)
+
+    selected_rows = {
+        process_id: _display_background_operation(rows)
+        for process_id, rows in operations_by_process.items()
+    }
     return {
         int(row[1]): {
             "operation_id": int(row[0]),
@@ -2189,8 +2747,22 @@ def _latest_background_operations(cursor, process_ids: list[int]) -> dict[int, d
             "local_outcome": str(row[5]) if row[5] is not None else None,
             "registration_error_message": str(row[6]) if row[6] is not None else None,
         }
-        for row in cursor.fetchall()
+        for row in selected_rows.values()
     }
+
+
+def _display_background_operation(rows: list[tuple]) -> tuple:
+    """Select the operation that currently determines the process status.
+
+    Dependent jobs are registered up front, so the newest operation may still
+    be queued while an earlier operation is running.  The first operation that
+    has not succeeded is the current one.  If the whole chain has succeeded,
+    keep the final operation as the historical display operation.
+    """
+    unfinished = [row for row in rows if row[5] != "SUCCEEDED"]
+    return min(unfinished, key=lambda row: int(row[0])) if unfinished else max(
+        rows, key=lambda row: int(row[0])
+    )
 
 
 def _with_ords_operation_statuses(jobs: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -2487,24 +3059,82 @@ def _insert_assets(cursor, media_id: int, assets: list[dict[str, str]]) -> None:
         )
 
 
-def _insert_background_operation(cursor, process_id: int) -> tuple[int, str]:
+def _insert_process_with_activity(
+    cursor,
+    source_id: int,
+    media_id: int,
+    status: str,
+    activity_type: str,
+    parent_process_id: int | None = None,
+) -> int:
+    process_var = cursor.var(int)
+    cursor.execute(
+        """INSERT INTO processes
+               (parent_process_id, source_id, media_item_id, status, started_at)
+           VALUES (:parent_id, :source_id, :media_id, :status, SYSTIMESTAMP)
+           RETURNING id INTO :process_id""",
+        {
+            "parent_id": parent_process_id,
+            "source_id": source_id,
+            "media_id": media_id,
+            "status": status,
+            "process_id": process_var,
+        },
+    )
+    process_id = int(process_var.getvalue()[0])
+    cursor.execute(
+        """INSERT INTO activities (process_id, activity_type, started_at)
+           VALUES (:process_id, :activity_type, SYSTIMESTAMP)""",
+        {"process_id": process_id, "activity_type": activity_type},
+    )
+    return process_id
+
+
+def _insert_background_operation(
+    cursor,
+    process_id: int,
+    operation_type: str = DIARIZATION_JOB_TYPE,
+    previous_operation_id: int | None = None,
+) -> tuple[int, str]:
     operation_var = cursor.var(int)
     public_id = str(uuid.uuid4())
-    idempotency_key = f"err_video_to_text:diarization:{public_id}"
+    idempotency_key = f"err_video_to_text:{operation_type}:{public_id}"
     cursor.execute(
         """INSERT INTO background_operations
                (public_id, process_id, previous_operation_id, operation_type,
                 attempt_number, idempotency_key)
-           VALUES (:public_id, :process_id, NULL, 'diarization', 1, :idempotency_key)
+           VALUES (:public_id, :process_id, :previous_operation_id,
+                   :operation_type, 1, :idempotency_key)
            RETURNING operation_id INTO :operation_id""",
         {
             "public_id": public_id,
             "process_id": process_id,
+            "previous_operation_id": previous_operation_id,
+            "operation_type": operation_type,
             "idempotency_key": idempotency_key,
             "operation_id": operation_var,
         },
     )
     return int(operation_var.getvalue()[0]), idempotency_key
+
+
+def _register_process_input_artifacts(process_id: int, paths: list[Path]) -> None:
+    artifacts = [artifact_metadata(path, transcript_artifact=False) for path in paths]
+    with connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT id
+                 FROM activities
+                WHERE process_id = :process_id AND activity_type = 'DOWNLOADING'
+                  AND finished_at IS NULL AND end_date IS NULL
+                ORDER BY id DESC FETCH FIRST 1 ROW ONLY""",
+            {"process_id": process_id},
+        )
+        row = cursor.fetchone()
+        if row is None:
+            raise RuntimeError("Process has no active input preparation activity")
+        insert_activity_artifacts(cursor, int(row[0]), artifacts)
+        conn.commit()
 
 
 def _set_operation_registered(operation_id: int, ords_job_id: int) -> None:
@@ -2541,6 +3171,37 @@ def _set_registration_error(operation_id: int, code: str, message: str) -> None:
                 "error_code": code[:100],
                 "error_message": message[:2000],
             },
+        )
+        conn.commit()
+
+
+def _cancel_retry_after_registration_error(process_id: int, code: str, message: str) -> None:
+    with connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """UPDATE activities
+                  SET finished_at = SYSTIMESTAMP,
+                      result = 'ERROR',
+                      error_code = :error_code,
+                      error_message = :error_message,
+                      last_updated = SYSTIMESTAMP
+                WHERE process_id = :process_id
+                  AND activity_type = 'DOWNLOADING'
+                  AND finished_at IS NULL
+                  AND end_date IS NULL""",
+            {
+                "process_id": process_id,
+                "error_code": code[:100],
+                "error_message": message[:2000],
+            },
+        )
+        cursor.execute(
+            """UPDATE processes
+                  SET status = 'CANCELLED', finished_at = SYSTIMESTAMP,
+                      last_updated = SYSTIMESTAMP
+                WHERE id = :process_id AND status = 'DOWNLOADING'
+                  AND finished_at IS NULL AND end_date IS NULL""",
+            {"process_id": process_id},
         )
         conn.commit()
 

@@ -19,3 +19,23 @@ def test_parser_handles_bom_crlf_note_tags_and_multiline_cues() -> None:
     assert cues[0].start == 1.0
     assert cues[0].end == 3.5
     assert cues[0].text == "Tere\nmaailm"
+
+
+def test_parser_skips_cues_without_text_and_preserves_source_ids() -> None:
+    document = """WEBVTT
+
+1
+00:00.000 --> 00:01.000
+Esimene
+
+2
+00:01.000 --> 00:01.080
+
+3
+00:01.080 --> 00:02.000
+Kolmas
+"""
+
+    cues = parse_vtt(document)
+
+    assert [(cue.id, cue.text) for cue in cues] == [("1", "Esimene"), ("3", "Kolmas")]

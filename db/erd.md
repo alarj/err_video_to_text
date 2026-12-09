@@ -32,6 +32,16 @@ erDiagram
     TRANSCRIPT_SEGMENTS ||--o{ TRANSCRIPT_SEGMENT_MODIFICATIONS : modified
     REVIEW_CANDIDATES ||--o{ TRANSCRIPT_SEGMENT_MODIFICATIONS : triggers
 
+    APP_USERS {
+        NUMBER user_id PK
+        VARCHAR2 public_id
+        VARCHAR2 identity_provider
+        VARCHAR2 external_subject
+        VARCHAR2 email
+        VARCHAR2 display_name
+        VARCHAR2 role_code
+        NUMBER enabled
+    }
     SOURCES {
         NUMBER id PK
         VARCHAR2 url
@@ -192,6 +202,11 @@ erDiagram
     }
 ```
 
+`APP_USERS` hoiab Google'i stabiilset `sub` identiteeti, e-posti, kuvatavat
+nime ja rakenduserolli. Paroole ei salvestata. Esmakordsel sisselogimisel
+luuakse aktiivne kasutaja rolliga `USER`; `ADMIN` roll määratakse otse
+andmebaasis. Soft delete kasutab tabeli tavapärast `end_date` veergu.
+
 ## Protsessi ja tegevuse reeglid
 
 - Protsess luuakse alles pärast seda, kui kasutaja on meedia valiku ja
@@ -241,23 +256,24 @@ MVP2.2 ajaloolised tegevuste tüübid on `DOWNLOADING`, `DIARIZING`,
 `MATERIALIZING_AUTOMATIC_DRAFT`, `WAITING_FOR_PARTICIPANTS`, `IN_REVIEW` ja
 `WAITING_FOR_RESULT`.
 
-MVP3 uue protsessi esimene tegevus on `DIARIZING`; `DOWNLOADING` jääb ainult
-varasemate protsesside ajalooliseks väärtuseks. ORDS-i üks `diarization` töö
-võib selle sees viia protsessi tehnilise materialiseerimisetapi kaudu
-`WAITING_FOR_PARTICIPANTS` olekusse.
+MVP3 uue saateprotsessi esimene tegevus on `DOWNLOADING`. VTT-ga meedial on
+üks `diarization` toiming. VTT-ta meedial on sama protsessi küljes kaks eraldi
+toimingut: `asr` ning ORDS-i `previous_job_id` kaudu selle järel käivituva
+`diarization`. ASR salvestab VTT-artefakti, kuid ei lõpeta saateprotsessi;
+diariseerimine jätkab sama tegevuslogi ja viib protsessi tehnilise
+materialiseerimisetapi kaudu `WAITING_FOR_PARTICIPANTS` olekusse. Kumbki
+worker ei registreeri teist tööd.
 
 ## Keskse järjekorra seos
 
 `background_operations.operation_id` on ORDS-i `application_job_id`.
 `ords_job_id` on keskse järjekorra tagastatud unikaalne töö ID ja
 `idempotency_key` tagab registreerimise korduskindluse. `operation_type`
-vastab ORDS-i `job_type_code` väärtusele; MVP3-s on lubatud ainult
-`diarization`.
+vastab ORDS-i `job_type_code` väärtusele (`asr` või `diarization`).
 
-`previous_operation_id` peab viitama sama `process_id` toimingule. Esimesel
-diariseerimisel on see `NULL`. Kui kasutaja ülevaatusele lisatakse hiljem uus
-automaatne etapp, saab see eraldi toimingu ja ORDS-i töö ning võib viidata
-eelmisele toimingule.
+`previous_operation_id` peab viitama sama `process_id` toimingule. VTT-ga
+meedia diariseerimisel on see `NULL`; VTT-ta meedia diariseerimisel viitab see
+sama saateprotsessi ASR-toimingule.
 
 `local_started_at`, `local_completed_at`, `local_outcome` ja kohalikud
 veaväljad kirjeldavad adapteri tegelikku täitmist, mitte järjekorra olekut.

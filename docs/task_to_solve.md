@@ -225,6 +225,23 @@ Reinsalu kontrolljooks tõestas, et `whisper-review` worker töötab tehniliselt
 
 MVP 1.2 `whisper-review` artefaktid jäävad katse ja diagnostika tõendiks, kuid Whisperi taastranskribeerimise haru ei ole järgmise arenduse alus. Seda ei tohi kasutada põhi-VTT parandamiseks ega kõneleja automaatseks ümberomistamiseks. Katse konkreetsed tulemused, vead ja viited on failis `lessons_learned.md`.
 
+See otsus kehtib jätkuvalt saadetele, mille ERR-i VTT on olemas. Kui video on
+olemas, kuid ERR ei paku üldse VTT-d, võib kasutaja URL-i kontrolli järel valida
+eraldi ASR-varutee. Sel juhul kasutatakse TTÜ loenguprojektis valideeritud
+`TalTechNLP/whisper-large-v3-turbo-et-verbatim-2604` mudelit, mitte ajaloolise
+review-spike'i `medium` mudelit. Olemasolevat VTT-d ei kirjutata ASR-iga üle.
+FastAPI loob sel juhul ühe saateprotsessi ning registreerib sellele kohe kaks
+eraldi taustatoimingut ja ORDS-tööd: ASR ning sellest `previous_job_id` kaudu
+sõltuva diariseerimise. ASR-worker ainult transkribeerib ning avaldab
+`ORIGINAL_VTT` ja `NORMALIZED_VTT` artefaktid; diariseerimisworker kasutab
+alati sama `NORMALIZED_VTT` sisendlepingut ega tea, kas VTT pärineb ERR-ist või
+ASR-ist. Workerid ei registreeri uusi töid. ASR-i
+sõnaajatemplitest moodustatakse valdavalt 4–7-sekundilised cue'd ning nende
+absoluutne ülempiir on 10 sekundit. Mõlema ASR-i loodud VTT alguses on
+süsteemiteade TalTechNLP mudeli ja toimetamata AI-transkriptsiooni kohta.
+Järgnev diariseerimine seob cue'd Pyannote'i kõnelejapiiridega, kuid ei muuda
+ega kirjuta `normalized.vtt` artefakti üle.
+
 ### MVP 1.3 — olemasoleva VTT forced-alignmenti spike
 
 MVP 1.3 eesmärk on kontrollida kitsalt A-tüüpi segalõikude parandatavust: üks ERR-i VTT cue sisaldab mitme kõneleja teksti, kuid VTT-l puuduvad sõnatasandi ajad. Katse ei tee uut transkriptsiooni. Ta joondab olemasoleva VTT teksti audioga ning seob joondatud sõnad Pyannote’i juba olemasolevate ajavahemikega.
@@ -466,8 +483,47 @@ loodud uutele taustatoimingutele. Täpne rakendusleping on dokumendis
 [`mvp3_ords_queue.md`](mvp3_ords_queue.md) ja keskse API leping failis
 `/home/ubuntu/projektid/jenkins/docs/api.md`.
 
+Katkestatud (`CANCELLED`) töö uuesti töötlemine loob alati uue protsessi, uue
+`background_operations` kirje, uue idempotentsusvõtme ja uue ORDS-i
+`diarization` töö. Vana protsessi ei avata ega kirjutata üle ning ORDS-i
+`previous_job_id` jääb `null`. Uuesti esitamine on lubatud ainult siis, kui
+sama meedia jaoks ei ole aktiivset protsessi. Veebiliides kuvab katkestatud töö
+juures nupu „Töötle uuesti”, mis kasutab salvestatud allika- ja meediaseost;
+kasutaja ei pea URL-i uuesti sisestama. Täpne endpoint ja veakäitumine on
+kirjeldatud dokumendis [`mvp3_ords_queue.md`](mvp3_ords_queue.md).
+
 Säilitatud korpus, semantiline otsing ja RAG jäävad võimalikku hilisemasse
 etappi; need ei kuulu MVP3-sse.
+
+### MVP4 — videoga transkriptsioonivaade
+
+Transkriptsiooni olemasolul on töö juures „Vaade”. Modaali ülaosas on ERR-i või
+Jupiteri otsevoog ning all transkriptsioon; valida saab aktiivsete versioonide
+vahel, vaikimisi on viimane. Vaade ei käivita videot automaatselt. Video
+käivitub kasutaja Play-nupust või ajamärgilt, ajamärk sünkroonib teksti ning
+„Jälgi teksti” taastab pärast käsitsi kerimist automaatse jälgimise. Brauser
+mäletab töö viimast vaatamiskohta. Videofaili ei laadita alla ega talletata.
+
+ERR-i senised HLS vood peavad jääma muutmata. Tuntud
+`dash/{vod|etvsaated}/.../manifest.mpd` kuju teisendatakse ainult brauserile
+antavas taasesitus-URL-is sama meedia HLS-sõsaraks; kanoniline andmebaasi URL
+säilib. Nii peab toimima nii uus `etvsaated` variant (nt protsess 148) kui ka
+senine HLS variant (nt protsess 149).
+
+MVP4 veeb ja API kasutavad TTÜ loenguprojektiga sama Google Identity Services
+sessioonimustrit. Esmakordse kasutaja roll on `USER`, `ADMIN` määratakse
+andmebaasis. `ADMIN` saab kasutada kogu senist funktsionaalsust. `USER` näeb
+ainult „Vaade” tingimusele vastavaid töid, ei näe URL-i sisestust ning saab
+kasutada ainult lisainfot, vaadet ja tulemusi. Vaade ja tulemused annavad
+`USER`-ile ainult viimase aktiivse transkriptsiooniversiooni.
+Sessiooni aegumisel peab iga kaitstud API-päringu `401` peitma rakenduse ja
+suunama kohe puhtale `/` sisselogimisvaatele; osalist vaadet ega API veateadet
+ei kuvata.
+
+`ADMIN` saab saate kinnitava modaaliga soft delete'ida, kui taustatöö ei ole
+tegelikult `CLAIMED` ega `RUNNING`. Kustutatakse loogiliselt ainult protsess;
+ORDS-i järjekorrakirjet ei kustutata. Hiljem claim'itud, kuid rakenduses juba
+suletud protsessi töö lõpetatakse katkestatuna pipeline'i käivitamata.
 
 ### Ühised andme- ja juurutuspõhimõtted alates MVP2-st
 
@@ -562,6 +618,14 @@ Hilisemas veebivormis näidatakse sama `media_items` nimekirja valitavate elemen
 ERR-i VTT puhul on täheldatud valedekodeeringut/mojibake’i, näiteks `Järgnevale` asemel vigane `JÃ¤rgnevale`. Tööriist peab esmalt säilitama algse VTT muutmata kujul ning seejärel looma dekodeeritud tööversiooni. Parandus peab olema deterministlik ja testitav, mitte teksti sisu muutva keelemudeli parandamine.
 
 MVP1 sisaldab VTT parseri fiksuurteste vähemalt järgmiste juhtumitega: UTF-8 BOM, CRLF ja LF reavahetused, mitmerealised lõigud, inline-tag’id, `NOTE` plokid, tühjad tekstilõigud ja korduvad/veerevad subtiitrid. Testides peab säilima õige ajavahemik ja tekst ning juba korrektne eestikeelne UTF-8 tekst ei tohi normaliseerimisel muutuda.
+
+Tühi tekstilõik tähendab cue'd, mille tekst on pärast inline-tag'ide eemaldamist
+ja tühikute kärpimist tühi. Selline cue jäetakse töötlusest ja
+materialiseerimisest välja, kuid `original.vtt` säilitatakse muutmata. Alles
+jäävate cue'de lähte-ID-sid ja ajavahemikke ei nummerdata vahele jäetud kirjete
+tõttu ümber. `transcript.json` ei tohi sisaldada tühja tekstiga segmenti, sest
+Oracle käsitleb tühja stringi `NULL`-ina ja `TRANSCRIPT_SEGMENTS.TEXT` on
+kohustuslik väli.
 
 ### Kõnelejate diarization ja VTT ühendamine
 

@@ -3,18 +3,27 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <link rel="stylesheet" href="./assets/app.css?v=32" />
+    <link rel="stylesheet" href="./assets/app.css?v=46" />
     <title>ERR2TEXT</title>
   </head>
   <body>
-    <main class="wrap">
+    <section id="loginView" class="login-view hidden" aria-labelledby="login-title">
+      <div class="card login-card">
+        <p class="eyebrow">ERR2TEXT</p>
+        <h1 id="login-title" data-i18n="auth.title"></h1>
+        <p data-i18n="auth.help"></p>
+        <div id="googleSignIn"></div>
+        <p id="loginMessage" class="message error" role="alert"></p>
+      </div>
+    </section>
+    <main id="appShell" class="wrap hidden">
       <header class="site-header">
-        <p class="eyebrow" data-i18n="app.eyebrow"></p>
+        <div class="site-user-row"><p class="eyebrow" data-i18n="app.eyebrow"></p><div><span id="signedInUser"></span> <button id="logoutButton" class="secondary-button" type="button" data-i18n="auth.logout"></button></div></div>
         <h1 data-i18n="app.title"></h1>
         <p class="lead" data-i18n="app.lead"></p>
       </header>
 
-      <section class="card" aria-labelledby="source-title">
+      <section id="sourceCard" class="card" aria-labelledby="source-title">
         <h2 id="source-title" data-i18n="source.title"></h2>
         <form id="resolveForm" novalidate>
           <label for="sourceUrl" data-i18n="source.url_label"></label>
@@ -51,24 +60,6 @@
         <div id="jobMessage" class="message" role="status" aria-live="polite"></div>
       </section>
 
-      <section id="jobCard" class="card hidden" aria-labelledby="job-title">
-        <div class="section-heading">
-          <div>
-            <p class="eyebrow" data-i18n="job.eyebrow"></p>
-            <h2 id="job-title"><span data-i18n="job.title"></span> <span id="jobId"></span></h2>
-          </div>
-          <span id="jobStatus" class="status-badge"></span>
-        </div>
-        <dl class="metadata-grid compact">
-          <div><dt data-i18n="job.submitted_label"></dt><dd id="jobSubmitted">-</dd></div>
-          <div><dt data-i18n="job.updated_label"></dt><dd id="jobUpdated">-</dd></div>
-        </dl>
-        <div id="jobError" class="message error hidden" role="alert"></div>
-        <div class="progress-note" id="jobProgressNote" data-i18n="job.waiting"></div>
-        <div id="eventList" class="event-list"></div>
-        <div id="artifactList" class="artifact-list hidden"></div>
-      </section>
-
       <section id="historyCard" class="card" aria-label="" data-i18n-aria-label="history.aria_label">
         <div class="section-heading">
           <div></div>
@@ -95,11 +86,50 @@
       <div id="artifactViewerMessage" class="message" role="status" aria-live="polite"></div>
       <div id="artifactViewerContent" class="artifact-viewer-content"></div>
     </dialog>
+    <dialog id="transcriptViewer" class="transcript-dialog" aria-modal="true">
+      <div class="transcript-dialog-head">
+        <h2 data-i18n="viewer.title"></h2>
+        <div class="transcript-dialog-controls">
+          <label class="version-selector" for="transcriptVersionSelect">
+            <span data-i18n="viewer.version"></span>
+            <select id="transcriptVersionSelect"></select>
+          </label>
+          <button id="transcriptViewerClose" class="secondary-button" type="button" data-i18n="artifacts.close"></button>
+        </div>
+      </div>
+      <div id="transcriptVideoContainer" class="transcript-video">
+        <div class="transcript-video-toolbar">
+          <button id="closeTranscriptVideo" class="secondary-button" type="button" data-i18n="viewer.close_video"></button>
+          <button id="followTranscript" class="secondary-button" type="button" data-i18n="viewer.follow_transcript" disabled></button>
+        </div>
+        <div class="transcript-video-grid is-single-video">
+          <video id="transcriptVideo" controls preload="metadata" playsinline></video>
+        </div>
+      </div>
+      <div id="transcriptViewerMessage" class="message" role="status" aria-live="polite"></div>
+      <div id="transcriptContent" class="markdown-viewer"></div>
+    </dialog>
     <dialog id="errorViewer" class="error-viewer" aria-modal="true">
       <h2 data-i18n="errors.title"></h2>
       <p id="errorViewerMessage"></p>
       <div class="error-viewer-actions">
         <button id="errorViewerOk" class="secondary-button" type="button" data-i18n="errors.ok"></button>
+      </div>
+    </dialog>
+    <dialog id="missingVttConfirm" class="participant-defaults-confirm" aria-modal="true">
+      <h2 data-i18n="missing_vtt.title"></h2>
+      <p data-i18n="missing_vtt.message"></p>
+      <div class="participant-defaults-confirm-actions">
+        <button id="missingVttCancel" class="secondary-button" type="button" data-i18n="missing_vtt.cancel"></button>
+        <button id="missingVttAccept" type="button" data-i18n="missing_vtt.accept"></button>
+      </div>
+    </dialog>
+    <dialog id="deleteJobConfirm" class="delete-job-confirm" aria-modal="true">
+      <h2 data-i18n="delete.title"></h2>
+      <p id="deleteJobConfirmMessage"></p>
+      <div class="delete-job-confirm-actions">
+        <button id="deleteJobCancel" class="secondary-button" type="button" data-i18n="delete.cancel"></button>
+        <button id="deleteJobAccept" class="danger-button" type="button" data-i18n="delete.confirm"></button>
       </div>
     </dialog>
     <dialog id="jobInfoViewer" class="job-viewer" aria-modal="true">
@@ -150,7 +180,8 @@
         </div>
       </div>
     </dialog>
+    <script src="https://accounts.google.com/gsi/client" async defer></script>
     <script src="./assets/vendor/hls-1.6.13.min.js" defer></script>
-    <script src="./assets/app.js?v=90" defer></script>
+    <script src="./assets/app.js?v=107" defer></script>
   </body>
 </html>

@@ -8,9 +8,13 @@ from typing import Any
 
 from err2text.errors import ExitCode, PipelineError
 from err2text.output import format_time, write_json
+from err2text.subtitles.notices import is_system_notice
 
 _WORD_RE = re.compile(r"[0-9A-Za-zÕÄÖÜŠŽõäöüšž]+")
 _SENTENCE_END_RE = re.compile(r"[.!?][\"'”’)]*$")
+_DASH_SPEAKER_BOUNDARY_RE = re.compile(r"(?<=[a-zõäöüšž])-+(?=[A-ZÕÄÖÜŠŽ])")
+_PUNCTUATED_DASH_SPEAKER_BOUNDARY_RE = re.compile(r"(?<=[.!?])-+(?=[A-ZÕÄÖÜŠŽ])")
+_CASE_SPEAKER_BOUNDARY_RE = re.compile(r"(?<=[a-zõäöüšž])(?=\s+[A-ZÕÄÖÜŠŽ])")
 MICRO_SPEAKER_SECONDS = 0.100
 EDGE_ONLY_SPEAKER_SECONDS = 0.500
 EDGE_TOUCH_SECONDS = 0.050
@@ -72,7 +76,7 @@ def find_candidates(transcript: dict[str, object], speakers: list[dict[str, obje
     result: list[dict[str, object]] = []
     spans = sorted(_items(speakers), key=lambda item: (float(item["start"]), float(item["end"])))
     for segment in _items(transcript.get("segments")):
-        if _is_system_notice(str(segment.get("text") or "")):
+        if is_system_notice(segment.get("text")):
             continue
         prediction = _prediction(segment, spans)
         segment_spans = _segment_spans(segment, spans)
@@ -142,16 +146,24 @@ def suggest_sentence_split(text: str, start: float, end: float, speakers: list[d
     prediction = _prediction({"id": "api", "start": start, "end": end, "text": text}, speakers)
     if prediction.get("status") != "candidate":
         return None
-    words = list(re.finditer(r"\S+", text))
-    index = prediction.get("boundary_after_word_index")
-    if not isinstance(index, int) or index < 0 or index >= len(words) - 1:
-        return None
+    split_at = prediction.get("proposed_split_at")
+    if not isinstance(split_at, int):
+        words = list(re.finditer(r"\S+", text))
+        index = prediction.get("boundary_after_word_index")
+        if not isinstance(index, int) or index < 0 or index >= len(words) - 1:
+            return None
+        split_at = words[index].end()
     transition = prediction.get("internal_pyannote_transitions") or prediction.get("raw_pyannote_transitions") or []
     if not transition:
         return None
-    split_at = words[index].end()
+    proposed_text = text
+    if prediction.get("remove_boundary_dash"):
+        dash_length = int(prediction.get("boundary_dash_length") or 1)
+        proposed_text = text[:split_at] + text[split_at + dash_length:]
     return {
         "split_at": split_at,
+        "text": proposed_text,
+        "boundary_kind": prediction.get("boundary_kind", "sentence_end"),
         "boundary_second": prediction.get("pyannote_transition_seconds"),
         "from_speaker_id": transition[0].get("from_speaker_id"),
         "to_speaker_id": transition[0].get("to_speaker_id"),
@@ -205,13 +217,6 @@ def _has_cross_speaker_overlap(spans: list[dict[str, object]]) -> bool:
             if str(left.get("speaker_id")) != str(right.get("speaker_id")):
                 return True
     return False
-
-
-def _is_system_notice(text: str) -> bool:
-    return " ".join(text.split()) in {
-        "Järgnevale saatele kuvatakse automaatsubtiitrid.",
-        "Teksti automaatsel tuvastamisel võib esineda ebatäpsusi.",
-    }
 
 
 def _review_case(case: dict[str, object], by_id: dict[str, dict[str, object]], spans: list[dict[str, object]]) -> dict[str, object]:
@@ -272,9 +277,19 @@ def _prediction(segment: dict[str, object], spans: list[dict[str, object]]) -> d
     ]
     candidates = [item for item in sentence_ends if abs(item[2] - float(transition["at"])) <= _SENTENCE_WINDOW_SECONDS]
     if not candidates:
+        fallback = _fallback_text_boundary(
+            str(segment.get("text", "")), start, end, transition, _segment_spans(segment, spans),
+        )
+        if fallback is None:
+            return base | {
+                "status": "no_sentence_end_within_2_seconds",
+                "pyannote_transition_seconds": transition["at"],
+            }
         return base | {
-            "status": "no_sentence_end_within_2_seconds",
+            "status": "candidate",
+            "edge_transition": edge_transition,
             "pyannote_transition_seconds": transition["at"],
+            **fallback,
         }
     index, word, estimated_seconds = min(candidates, key=lambda item: abs(item[2] - float(transition["at"])))
     return base | {
@@ -285,6 +300,60 @@ def _prediction(segment: dict[str, object], spans: list[dict[str, object]]) -> d
         "boundary_after_word_index": index,
         "estimated_boundary_seconds": round(estimated_seconds, 3),
         "estimated_distance_seconds": round(abs(estimated_seconds - float(transition["at"])), 3),
+        "boundary_kind": "sentence_end",
+    }
+
+
+def _fallback_text_boundary(
+    text: str,
+    start: float,
+    end: float,
+    transition: dict[str, object],
+    spans: list[dict[str, object]],
+) -> dict[str, object] | None:
+    """Find a VTT speaker marker only when Pyannote independently supports it.
+
+    Newer ERR captions sometimes join two turns as ``word-Next`` and sometimes
+    omit the dash as ``word Next``.  Neither shape is authoritative on its own:
+    both adjacent Pyannote speakers must occupy at least half a second of the cue.
+    """
+    durations = _speaker_durations(spans)
+    from_speaker = str(transition.get("from_speaker_id") or "")
+    to_speaker = str(transition.get("to_speaker_id") or "")
+    if durations.get(from_speaker, 0.0) < EDGE_ONLY_SPEAKER_SECONDS:
+        return None
+    if durations.get(to_speaker, 0.0) < EDGE_ONLY_SPEAKER_SECONDS:
+        return None
+
+    words = list(_WORD_RE.finditer(text))
+    if len(words) < 2:
+        return None
+    boundaries: list[tuple[int, str, int, float]] = []
+    for kind, pattern, remove_dash in (
+        ("punctuated_dash_speaker_marker", _PUNCTUATED_DASH_SPEAKER_BOUNDARY_RE, True),
+        ("dash_speaker_marker", _DASH_SPEAKER_BOUNDARY_RE, True),
+        ("case_transition", _CASE_SPEAKER_BOUNDARY_RE, False),
+    ):
+        for match in pattern.finditer(text):
+            split_at = match.start()
+            words_before = sum(1 for word in words if word.end() <= split_at)
+            if words_before <= 0 or words_before >= len(words):
+                continue
+            estimate = start + (end - start) * words_before / len(words)
+            if abs(estimate - float(transition["at"])) <= _SENTENCE_WINDOW_SECONDS:
+                boundaries.append((split_at, kind, len(match.group(0)) if remove_dash else 0, estimate))
+    if not boundaries:
+        return None
+    split_at, kind, dash_length, estimate = min(
+        boundaries, key=lambda item: abs(item[3] - float(transition["at"])),
+    )
+    return {
+        "boundary_kind": kind,
+        "proposed_split_at": split_at,
+        "remove_boundary_dash": dash_length > 0,
+        "boundary_dash_length": dash_length,
+        "estimated_boundary_seconds": round(estimate, 3),
+        "estimated_distance_seconds": round(abs(estimate - float(transition["at"])), 3),
     }
 
 

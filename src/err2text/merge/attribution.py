@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from err2text.models import Cue, Segment, SpeakerSpan
+from err2text.subtitles.notices import is_system_notice
 
 _HIGH = 0.80
 _MEDIUM = 0.50
@@ -16,6 +17,14 @@ def merge_cues(cues: list[Cue], spans: list[SpeakerSpan], time_offset_seconds: f
     result: list[Segment] = []
     shifted = [SpeakerSpan(s.speaker_id, s.start + time_offset_seconds, s.end + time_offset_seconds) for s in spans]
     for cue in cues:
+        if is_system_notice(cue.text):
+            result.append(Segment(
+                id=f"seg_{len(result) + 1:04d}", start=cue.start, end=cue.end,
+                speaker_id=None, speaker_name=None, speaker_name_source=None,
+                attribution_status="unassigned", vtt_cue_ids=[cue.id], overlap_ratio=0.0,
+                attribution_confidence="unknown", split_estimated=False, text=cue.text,
+            ))
+            continue
         overlaps: dict[str, float] = {}
         for span in shifted:
             overlap = max(0.0, min(cue.end, span.end) - max(cue.start, span.start))
