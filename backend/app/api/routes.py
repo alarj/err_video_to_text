@@ -28,6 +28,9 @@ from app.auth import AppUser, admin_user, current_user
 from app.services.resolver import resolve
 from app.services.ords import ASR_JOB_TYPE, DIARIZATION_JOB_TYPE, OrdsClient, OrdsError, OrdsSettings
 from app.services.participant_review import select_speaker_samples
+from app.services.materializer import artifact_metadata, insert_activity_artifacts
+from app.services.transcript_input import prepare_err_vtt_input
+from err2text.config import ensure_external_output, settings
 from err2text.errors import PipelineError
 from err2text.sentence_boundary_review.runner import suggest_sentence_split
 
@@ -323,6 +326,31 @@ def create_job(request: CreateJobRequest) -> JobResponse:
     if not registrations:
         return JobResponse(id=process_id, status=status)
 
+    if media.transcription_mode == "VTT":
+        try:
+            config = settings()
+            output_dir = ensure_external_output(
+                config.runtime_root / "outputs" / f"process-{process_id}", config
+            )
+            input_paths = prepare_err_vtt_input(
+                output_dir,
+                source_url=source_url,
+                selected_media=media.model_dump(mode="json"),
+                assets=[*media.assets, *request.assets],
+            )
+            _register_process_input_artifacts(process_id, input_paths)
+        except Exception as exc:
+            code = exc.code.name if isinstance(exc, PipelineError) else type(exc).__name__
+            message = str(exc)
+            _set_registration_error(int(registrations[0]["operation_id"]), code, message)
+            _cancel_retry_after_registration_error(process_id, code, message)
+            return JobResponse(
+                id=process_id,
+                status="CANCELLED",
+                queue_status="REGISTRATION_ERROR",
+                error_message=message,
+            )
+
     if published_at is None:  # Guard for type narrowing; new root jobs require it above.
         raise RuntimeError("New diarization operation has no published date")
     media_title = f"{published_at.date().isoformat()} — {media.title or request.title or 'ERR media'}"
@@ -362,8 +390,7 @@ def create_job(request: CreateJobRequest) -> JobResponse:
 
 @router.post("/jobs/{job_id}/retry", response_model=JobResponse, status_code=201, dependencies=[Depends(admin_user)])
 def retry_job(job_id: int) -> JobResponse:
-    operation_id: int
-    idempotency_key: str
+    registrations: list[dict[str, object]] = []
     with connection() as conn:
         cursor = conn.cursor()
         try:
@@ -388,7 +415,13 @@ def retry_job(job_id: int) -> JobResponse:
                     detail=f"Media already has active process {active_process}",
                 )
             cursor.execute(
-                """SELECT src.published_date, NVL(src.title, m.title)
+                """SELECT src.published_date, NVL(src.title, m.title), src.url,
+                          m.canonical_url, m.external_id, m.duration_second,
+                          m.media_type, m.title,
+                          (SELECT ma.url FROM media_assets ma
+                            WHERE ma.media_item_id = m.id
+                              AND ma.asset_type = 'VTT' AND ma.end_date IS NULL
+                            ORDER BY ma.id DESC FETCH FIRST 1 ROW ONLY)
                      FROM sources src
                      JOIN media_items m ON m.id = :media_id AND m.end_date IS NULL
                     WHERE src.id = :source_id AND src.end_date IS NULL""",
@@ -397,7 +430,8 @@ def retry_job(job_id: int) -> JobResponse:
             metadata = cursor.fetchone()
             if metadata is None:
                 raise HTTPException(status_code=409, detail="Job source or media is no longer available")
-            published_at, title = metadata
+            published_at, title, source_url = metadata[:3]
+            vtt_url = str(metadata[8]) if metadata[8] is not None else None
             if published_at is None:
                 raise HTTPException(status_code=422, detail="published_date is required for ORDS queue display")
 
@@ -419,39 +453,113 @@ def retry_job(job_id: int) -> JobResponse:
                    VALUES (:process_id, 'DOWNLOADING', SYSTIMESTAMP)""",
                 {"process_id": retry_process_id},
             )
-            operation_id, idempotency_key = _insert_background_operation(cursor, retry_process_id)
+            if vtt_url:
+                operation_id, idempotency_key = _insert_background_operation(
+                    cursor, retry_process_id, DIARIZATION_JOB_TYPE
+                )
+                registrations = [{
+                    "operation_id": operation_id,
+                    "operation_type": DIARIZATION_JOB_TYPE,
+                    "process_id": retry_process_id,
+                    "idempotency_key": idempotency_key,
+                }]
+            else:
+                asr_operation_id, asr_key = _insert_background_operation(
+                    cursor, retry_process_id, ASR_JOB_TYPE
+                )
+                diarization_operation_id, diarization_key = _insert_background_operation(
+                    cursor,
+                    retry_process_id,
+                    DIARIZATION_JOB_TYPE,
+                    previous_operation_id=asr_operation_id,
+                )
+                registrations = [
+                    {
+                        "operation_id": asr_operation_id,
+                        "operation_type": ASR_JOB_TYPE,
+                        "process_id": retry_process_id,
+                        "idempotency_key": asr_key,
+                    },
+                    {
+                        "operation_id": diarization_operation_id,
+                        "operation_type": DIARIZATION_JOB_TYPE,
+                        "process_id": retry_process_id,
+                        "idempotency_key": diarization_key,
+                    },
+                ]
             conn.commit()
         except Exception:
             conn.rollback()
             raise
 
+    if vtt_url:
+        try:
+            config = settings()
+            output_dir = ensure_external_output(
+                config.runtime_root / "outputs" / f"process-{retry_process_id}", config
+            )
+            input_paths = prepare_err_vtt_input(
+                output_dir,
+                source_url=str(source_url),
+                selected_media={
+                    "index": 1,
+                    "title": str(metadata[7]) if metadata[7] is not None else None,
+                    "canonical_url": str(metadata[3]),
+                    "vod_id": str(metadata[4]) if metadata[4] is not None else None,
+                    "duration_seconds": float(metadata[5]) if metadata[5] is not None else None,
+                    "media_type": str(metadata[6]) if metadata[6] is not None else None,
+                    "assets": [{"asset_type": "VTT", "url": vtt_url}],
+                    "transcription_mode": "VTT",
+                },
+                assets=[{"asset_type": "VTT", "url": vtt_url}],
+            )
+            _register_process_input_artifacts(retry_process_id, input_paths)
+        except Exception as exc:
+            code = exc.code.name if isinstance(exc, PipelineError) else type(exc).__name__
+            message = str(exc)
+            _set_registration_error(int(registrations[0]["operation_id"]), code, message)
+            _cancel_retry_after_registration_error(retry_process_id, code, message)
+            return JobResponse(
+                id=retry_process_id,
+                status="CANCELLED",
+                queue_status="REGISTRATION_ERROR",
+                error_message=message,
+            )
+
     media_title = f"{published_at.date().isoformat()} — {title or 'ERR media'}"
     media_published_date = _utc_iso(published_at) or published_at.date().isoformat()
-    try:
-        registered = _ords_client().register_diarization(
-            operation_id=operation_id,
-            process_id=retry_process_id,
-            idempotency_key=idempotency_key,
-            media_title=media_title,
-            media_published_date=media_published_date,
-        )
-        ords_job_id = int(registered["job_id"])
-        _set_operation_registered(operation_id, ords_job_id)
-        return JobResponse(
-            id=retry_process_id,
-            status="DOWNLOADING",
-            queue_status=str(registered.get("status") or "QUEUED"),
-        )
-    except (OrdsError, KeyError, TypeError, ValueError) as exc:
-        code = exc.code if isinstance(exc, OrdsError) else "INVALID_ORDS_RESPONSE"
-        _set_registration_error(operation_id, code, str(exc))
-        _cancel_retry_after_registration_error(retry_process_id, code, str(exc))
-        return JobResponse(
-            id=retry_process_id,
-            status="CANCELLED",
-            queue_status="REGISTRATION_ERROR",
-            error_message=str(exc),
-        )
+    previous_job_id: int | None = None
+    for index, registration in enumerate(registrations):
+        operation_id = int(registration["operation_id"])
+        try:
+            registered = _ords_client().register_job(
+                operation_id=operation_id,
+                operation_type=str(registration["operation_type"]),
+                process_id=retry_process_id,
+                idempotency_key=str(registration["idempotency_key"]),
+                media_title=media_title,
+                media_published_date=media_published_date,
+                previous_job_id=previous_job_id,
+            )
+            previous_job_id = int(registered["job_id"])
+            _set_operation_registered(operation_id, previous_job_id)
+        except (OrdsError, KeyError, TypeError, ValueError) as exc:
+            code = exc.code if isinstance(exc, OrdsError) else "INVALID_ORDS_RESPONSE"
+            _set_registration_error(operation_id, code, str(exc))
+            for pending in registrations[index + 1:]:
+                _set_registration_error(
+                    int(pending["operation_id"]),
+                    "PREVIOUS_JOB_NOT_REGISTERED",
+                    f"{registration['operation_type']} job registration failed",
+                )
+            _cancel_retry_after_registration_error(retry_process_id, code, str(exc))
+            return JobResponse(
+                id=retry_process_id,
+                status="CANCELLED",
+                queue_status="REGISTRATION_ERROR",
+                error_message=str(exc),
+            )
+    return JobResponse(id=retry_process_id, status="DOWNLOADING", queue_status="QUEUED")
 
 
 @router.get("/jobs")
@@ -3008,6 +3116,25 @@ def _insert_background_operation(
         },
     )
     return int(operation_var.getvalue()[0]), idempotency_key
+
+
+def _register_process_input_artifacts(process_id: int, paths: list[Path]) -> None:
+    artifacts = [artifact_metadata(path, transcript_artifact=False) for path in paths]
+    with connection() as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """SELECT id
+                 FROM activities
+                WHERE process_id = :process_id AND activity_type = 'DOWNLOADING'
+                  AND finished_at IS NULL AND end_date IS NULL
+                ORDER BY id DESC FETCH FIRST 1 ROW ONLY""",
+            {"process_id": process_id},
+        )
+        row = cursor.fetchone()
+        if row is None:
+            raise RuntimeError("Process has no active input preparation activity")
+        insert_activity_artifacts(cursor, int(row[0]), artifacts)
+        conn.commit()
 
 
 def _set_operation_registered(operation_id: int, ords_job_id: int) -> None:

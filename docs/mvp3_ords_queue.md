@@ -26,8 +26,8 @@ kirjeldavad äriprotsessi ning selle etappe, kuid ei ole järjekord.
 `execution_started_at` on ainult kohaliku etapi tegeliku alguse auditiväli.
 
 Töötlemise ajaloo vaates kuvatakse VTT-ga protsessil automaatne `diarization`
-ühe ORDS-toiminguna. VTT-ta meedia korral on `asr` ja `diarization` kaks
-eraldi protsessi ning kaks eraldi ORDS-toimingut. Neile järgnevad kohalikud
+ühe ORDS-toiminguna. VTT-ta meedia korral on `asr` ja `diarization` ühe
+saateprotsessi kaks eraldi ORDS-toimingut. Neile järgnevad kohalikud
 kasutajaetapid (näiteks osalejate ülevaatus). ORDS-ile eelnenud protsessidel
 `background_operations` kirjet ei ole ja nende olemasolev `activities` ajalugu
 kuvatakse muutmata.
@@ -61,16 +61,19 @@ toiminguliigid on `asr` ja `diarization`.
 
 ## 5. Töö loomine
 
-Pärast kasutaja kinnitust teeb API järgmise kohaliku tehingu. Olemasoleva VTT
-korral luuakse üks diariseerimisprotsess. Puuduva VTT korral luuakse kaks
-eraldi `processes` rida ja kummalegi oma `background_operations` kirje:
-ASR ning diariseerimine.
+Pärast kasutaja kinnitust loob API alati ühe saate `processes` rea. Olemasoleva
+VTT korral avaldab API enne ORDS-i töö registreerimist selle protsessi
+`ORIGINAL_VTT` ja `NORMALIZED_VTT` artefaktid ning loob ühe
+`background_operations` kirje. Puuduva VTT korral loob API sama protsessi alla
+kaks `background_operations` kirjet: ASR ning diariseerimine.
 
 1. salvestab allika ja valitud meedia;
-2. loob uue `processes` rea staatusega `DIARIZING`;
-3. loob esimese `DIARIZING` tegevuse ilma `execution_started_at` väärtuseta;
-4. loob `background_operations` rea ja muutumatu idempotentsusvõtme;
-5. commit'ib kohaliku tehingu.
+2. loob uue `processes` rea staatusega `DOWNLOADING`;
+3. loob esimese `DOWNLOADING` tegevuse ilma `execution_started_at` väärtuseta;
+4. avaldab olemasoleva VTT korral protsessi püsivad VTT-artefaktid;
+5. loob ühe või kaks `background_operations` rida ja muutumatud
+   idempotentsusvõtmed;
+6. commit'ib kohaliku tehingu.
 
 Seejärel registreerib API töö või tööd `POST /application/jobs` kaudu. VTT-ta
 meedia korral registreeritakse esmalt `asr` töö `previous_job_id = null`
@@ -107,15 +110,27 @@ kohalikult.
 
 ## 6. Diariseerimistöö ulatus
 
-Olemasoleva VTT-ga `diarization` töö täidab automaatse algvoo:
+Olemasoleva VTT korral valmistab API enne taustatöö registreerimist ette
+diariseerimise kanonilise sisendi:
 
-1. lahendab salvestatud allika uuesti ja leiab valitud meedia;
-2. laadib alla audio ja kasutab ERR-i VTT-d;
-3. säilitab ning normaliseerib VTT;
-4. teeb audio diariseerimise;
-5. liidab diariseerimise VTT tekstiga;
-6. materialiseerib `AUTOMATIC_DRAFT` versiooni ja selle artefaktid;
-7. viib protsessi kasutaja osalejate ülevaatuse algolekusse.
+1. salvestab ERR-i muutmata VTT `original.vtt` failina ja `ORIGINAL_VTT`
+   artefaktina;
+2. normaliseerib selle `normalized.vtt` failiks ja `NORMALIZED_VTT`
+   artefaktiks.
+
+`diarization` töö täidab seejärel mõlemal sisenditeel sama voogu:
+
+1. leiab valitud meedia ja protsessi aktiivse `NORMALIZED_VTT` artefakti;
+2. laadib audio oma tühja `work/operation-<id>/` töökataloogi;
+3. teeb audio diariseerimise;
+4. liidab diariseerimise normaliseeritud VTT tekstiga;
+5. materialiseerib `AUTOMATIC_DRAFT` versiooni ja selle artefaktid;
+6. viib protsessi kasutaja osalejate ülevaatuse algolekusse.
+
+Diariseerimine ei kontrolli ega haruta käitumist selle järgi, kas
+`NORMALIZED_VTT` pärineb ERR-ist või ASR-ist. Püsiv väljund asub alati
+`outputs/process-<id>/`; tühja kataloogi nõue kehtib ainult konkreetse
+taustatoimingu ajutisele töökataloogile.
 
 Puuduv VTT ei ole meedia puudumise viga:
 URL-i kontroll tagastab leitud meedia `ASR` valikuna ning protsess ja ORDS-i
@@ -126,14 +141,18 @@ Sama saateprotsessi ASR-toiming laadib audio, transkribeerib selle pin'itud TalT
 `verbatim-2604` mudeliga ja salvestab sõnaajatemplitest valdavalt
 4–7-sekundilised cue'd. Eelistatakse lausemärki või loomulikku pausi ning
 rakendatakse 10-sekundilist ülempiiri. ASR-i toorväljund säilib
-`asr_transcript.json` artefaktina ja loodud cue'd `normalized.vtt` artefaktina.
-ASR-toiming ei diariseeri ega registreeri töid.
+`asr_transcript.json` tehnilise artefaktina. ASR avaldab cue'd esmalt
+`original.vtt` ja seejärel sama normaliseerimise läbinud `normalized.vtt`
+failina, artefaktitüüpidega `ORIGINAL_VTT` ja `NORMALIZED_VTT`. Mõlema VTT
+alguses on `SYSTEM_NOTICE`, mis ütleb, et transkriptsioon loodi TalTechNLP
+kõnetuvastusmudeliga saate heliribast ja on toimetamata. ASR-toiming ei
+diariseeri ega registreeri töid.
 
 Sama saateprotsessi diariseerimistoiming muutub ORDS-is claim'itavaks alles
-pärast ASR-i edukat lõppu. See loeb sama protsessi ASR-i VTT-artefakti, teeb
-Pyannote'i diariseerimise ning materialiseerib tavapärase automaatse drafti.
-Diariseerimisworker ei transkribeeri ega registreeri töid. `original.vtt`
-tekib ainult ERR-ist tegelikult saadud VTT korral.
+pärast ASR-i edukat lõppu. See loeb sama protsessi aktiivset
+`NORMALIZED_VTT` artefakti, teeb Pyannote'i diariseerimise ning materialiseerib
+tavapärase automaatse drafti. Diariseerimisworker ei transkribeeri, ei kasuta
+ASR-i tehnilist JSON-i ega registreeri töid.
 
 VTT parser jätab enne diariseerimisega liitmist vahele cue'd, mille tekst on
 pärast inline-tag'ide eemaldamist ja tühikute kärpimist tühi. Tühja cue
@@ -197,9 +216,9 @@ Kordusesitamist käsitletakse uue tööna:
 1. vana protsess ja selle toimingud jäävad muutmata auditajalukku;
 2. luuakse uus `processes` rida, esimene tegevus ja uus
    `background_operations` rida uue idempotentsusvõtmega;
-3. ORDS-is registreeritakse uus `diarization` töö, mille
-   `application_job_id` on uue kohaliku toimingu ID, `parameters.process_id`
-   on uue protsessi ID ja `previous_job_id` on `null`;
+3. olemasoleva VTT korral avaldatakse uuel protsessil VTT sisendartefaktid ja
+   registreeritakse uus `diarization` töö; VTT-ta meedia korral registreeritakse
+   uus `asr` ning sellest sõltuv `diarization` töö;
 4. worker kirjutab tulemused uue protsessi väljundkataloogi ega kasuta vana
    protsessi osalist väljundit.
 

@@ -7,12 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from err2text.sentence_boundary_review.runner import find_candidates
-
-
-SYSTEM_NOTICES = {
-    "Järgnevale saatele kuvatakse automaatsubtiitrid.",
-    "Teksti automaatsel tuvastamisel võib esineda ebatäpsusi.",
-}
+from err2text.subtitles.notices import is_system_notice
 
 
 @dataclass(frozen=True)
@@ -23,7 +18,11 @@ class PreparedMaterialization:
     artifacts: list[dict[str, Any]]
 
 
-def prepare(result_dir: Path, artifact_overrides: dict[str, dict[str, Any]] | None = None) -> PreparedMaterialization:
+def prepare(
+    result_dir: Path,
+    artifact_overrides: dict[str, dict[str, Any]] | None = None,
+    excluded_paths: set[Path] | None = None,
+) -> PreparedMaterialization:
     transcript = _read_json(result_dir / "transcript.json")
     speakers = _read_json(result_dir / "speakers.json")
     for segment in transcript.get("segments", []):
@@ -32,8 +31,9 @@ def prepare(result_dir: Path, artifact_overrides: dict[str, dict[str, Any]] | No
             raise ValueError(f"Transcript segment {segment.get('id')} exceeds Oracle VARCHAR2(4000)")
     candidates = find_candidates(transcript, [item for item in speakers.get("segments", []) if isinstance(item, dict)])
     artifacts = []
+    excluded = {path.resolve() for path in (excluded_paths or set())}
     for path in sorted(result_dir.iterdir()):
-        if not path.is_file():
+        if not path.is_file() or path.resolve() in excluded:
             continue
         override = (artifact_overrides or {}).get(path.name, {})
         artifacts.append(artifact_metadata(
@@ -44,7 +44,13 @@ def prepare(result_dir: Path, artifact_overrides: dict[str, dict[str, Any]] | No
     return PreparedMaterialization(transcript, speakers, candidates, artifacts)
 
 
-def materialize(cursor: Any, process_id: int, activity_id: int, prepared: PreparedMaterialization) -> None:
+def materialize(
+    cursor: Any,
+    process_id: int,
+    activity_id: int,
+    prepared: PreparedMaterialization,
+    existing_transcript_artifact_ids: list[int] | None = None,
+) -> int:
     transcript = prepared.transcript
     speakers = prepared.speakers
     version_id = _insert_version(cursor, process_id, activity_id)
@@ -52,6 +58,12 @@ def materialize(cursor: Any, process_id: int, activity_id: int, prepared: Prepar
     segment_ids = _insert_segments(cursor, version_id, transcript, participant_ids, speakers)
     _insert_candidates(cursor, segment_ids, prepared.candidates)
     _insert_artifacts(cursor, activity_id, version_id, prepared.artifacts)
+    for artifact_id in existing_transcript_artifact_ids or []:
+        cursor.execute(
+            "INSERT INTO transcript_artifacts (transcript_version_id, artifact_id) VALUES (:version_id, :artifact_id)",
+            {"version_id": version_id, "artifact_id": artifact_id},
+        )
+    return version_id
 
 
 def _insert_version(cursor: Any, process_id: int, activity_id: int) -> int:
@@ -93,7 +105,7 @@ def _insert_segments(
     result: dict[str, int] = {}
     for number, segment in enumerate(transcript.get("segments", []), start=1):
         text = str(segment.get("text") or "")
-        segment_type = "SYSTEM_NOTICE" if _is_system_notice(text) else "SPEECH"
+        segment_type = "SYSTEM_NOTICE" if is_system_notice(text) else "SPEECH"
         value = cursor.var(int)
         cursor.execute(
             """INSERT INTO transcript_segments
@@ -159,6 +171,21 @@ def _insert_candidates(cursor: Any, segment_ids: dict[str, int], candidates: lis
 
 
 def _insert_artifacts(cursor: Any, activity_id: int, version_id: int, artifacts: list[dict[str, Any]]) -> None:
+    artifact_ids = insert_activity_artifacts(cursor, activity_id, artifacts)
+    for artifact, artifact_id in zip(artifacts, artifact_ids, strict=True):
+        if artifact.get("transcript_artifact", False):
+            cursor.execute(
+                "INSERT INTO transcript_artifacts (transcript_version_id, artifact_id) VALUES (:version_id, :artifact_id)",
+                {"version_id": version_id, "artifact_id": artifact_id},
+            )
+
+
+def insert_activity_artifacts(
+    cursor: Any,
+    activity_id: int,
+    artifacts: list[dict[str, Any]],
+) -> list[int]:
+    artifact_ids: list[int] = []
     for artifact in artifacts:
         value = cursor.var(int)
         cursor.execute(
@@ -175,19 +202,12 @@ def _insert_artifacts(cursor: Any, activity_id: int, version_id: int, artifacts:
             },
         )
         artifact_id = int(value.getvalue()[0])
+        artifact_ids.append(artifact_id)
         cursor.execute(
             "INSERT INTO activity_artifacts (activity_id, artifact_id) VALUES (:activity_id, :artifact_id)",
             {"activity_id": activity_id, "artifact_id": artifact_id},
         )
-        if artifact.get("transcript_artifact", False):
-            cursor.execute(
-                "INSERT INTO transcript_artifacts (transcript_version_id, artifact_id) VALUES (:version_id, :artifact_id)",
-                {"version_id": version_id, "artifact_id": artifact_id},
-            )
-
-
-def _is_system_notice(text: str) -> bool:
-    return " ".join(text.split()) in SYSTEM_NOTICES
+    return artifact_ids
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -242,5 +262,6 @@ def _artifact_type(path: Path) -> str:
         "run_metadata.json": "RUN_METADATA_JSON",
         "speaker_review.json": "AUTOMATIC_SPEAKER_REVIEW_JSON",
         "asr_transcript.json": "AUTOMATIC_ASR_JSON",
+        "asr_run_metadata.json": "AUTOMATIC_ASR_RUN_METADATA_JSON",
     }
     return names.get(path.name, "AUTOMATIC_TRANSCRIPT_MARKDOWN" if path.name.endswith("-transcript.md") else "FILE")

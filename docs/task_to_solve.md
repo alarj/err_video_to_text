@@ -232,12 +232,15 @@ eraldi ASR-varutee. Sel juhul kasutatakse TTÜ loenguprojektis valideeritud
 review-spike'i `medium` mudelit. Olemasolevat VTT-d ei kirjutata ASR-iga üle.
 FastAPI loob sel juhul ühe saateprotsessi ning registreerib sellele kohe kaks
 eraldi taustatoimingut ja ORDS-tööd: ASR ning sellest `previous_job_id` kaudu
-sõltuva diariseerimise. ASR-worker ainult
-transkribeerib ja salvestab VTT-artefakti; diariseerimisworker ainult kasutab
-valmis VTT-d ja diariseerib. Workerid ei registreeri uusi töid. ASR-i
+sõltuva diariseerimise. ASR-worker ainult transkribeerib ning avaldab
+`ORIGINAL_VTT` ja `NORMALIZED_VTT` artefaktid; diariseerimisworker kasutab
+alati sama `NORMALIZED_VTT` sisendlepingut ega tea, kas VTT pärineb ERR-ist või
+ASR-ist. Workerid ei registreeri uusi töid. ASR-i
 sõnaajatemplitest moodustatakse valdavalt 4–7-sekundilised cue'd ning nende
-absoluutne ülempiir on 10 sekundit. Järgnev diariseerimine seob need
-Pyannote'i kõnelejapiiridega.
+absoluutne ülempiir on 10 sekundit. Mõlema ASR-i loodud VTT alguses on
+süsteemiteade TalTechNLP mudeli ja toimetamata AI-transkriptsiooni kohta.
+Järgnev diariseerimine seob cue'd Pyannote'i kõnelejapiiridega, kuid ei muuda
+ega kirjuta `normalized.vtt` artefakti üle.
 
 ### MVP 1.3 — olemasoleva VTT forced-alignmenti spike
 

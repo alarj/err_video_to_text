@@ -8,6 +8,7 @@ from typing import Any
 
 from err2text.errors import ExitCode, PipelineError
 from err2text.output import format_time, write_json
+from err2text.subtitles.notices import is_system_notice
 
 _WORD_RE = re.compile(r"[0-9A-Za-zÕÄÖÜŠŽõäöüšž]+")
 _SENTENCE_END_RE = re.compile(r"[.!?][\"'”’)]*$")
@@ -75,7 +76,7 @@ def find_candidates(transcript: dict[str, object], speakers: list[dict[str, obje
     result: list[dict[str, object]] = []
     spans = sorted(_items(speakers), key=lambda item: (float(item["start"]), float(item["end"])))
     for segment in _items(transcript.get("segments")):
-        if _is_system_notice(str(segment.get("text") or "")):
+        if is_system_notice(segment.get("text")):
             continue
         prediction = _prediction(segment, spans)
         segment_spans = _segment_spans(segment, spans)
@@ -216,13 +217,6 @@ def _has_cross_speaker_overlap(spans: list[dict[str, object]]) -> bool:
             if str(left.get("speaker_id")) != str(right.get("speaker_id")):
                 return True
     return False
-
-
-def _is_system_notice(text: str) -> bool:
-    return " ".join(text.split()) in {
-        "Järgnevale saatele kuvatakse automaatsubtiitrid.",
-        "Teksti automaatsel tuvastamisel võib esineda ebatäpsusi.",
-    }
 
 
 def _review_case(case: dict[str, object], by_id: dict[str, dict[str, object]], spans: list[dict[str, object]]) -> dict[str, object]:

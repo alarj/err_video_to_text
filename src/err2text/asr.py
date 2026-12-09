@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from err2text.errors import ExitCode, PipelineError
-from err2text.models import Cue, SpeakerSpan
+from err2text.models import Cue
 
 
 MODEL_ID = "TalTechNLP/whisper-large-v3-turbo-et-verbatim-2604"
@@ -136,9 +136,8 @@ def transcribe_audio(audio_path: Path, *, cpu_threads: int, hf_cache: Path) -> d
     }
 
 
-def build_cues(asr_result: dict[str, Any], spans: list[SpeakerSpan] | None = None) -> list[Cue]:
-    """Build readable ASR cues; speaker boundaries are optional input."""
-    spans = spans or []
+def build_cues(asr_result: dict[str, Any]) -> list[Cue]:
+    """Build readable ASR cues without any dependency on diarization."""
     words = []
     for segment in asr_result.get("segments", []):
         if not isinstance(segment, dict):
@@ -153,34 +152,26 @@ def build_cues(asr_result: dict[str, Any], spans: list[SpeakerSpan] | None = Non
             end = float(word["end"])
             if end <= start:
                 continue
-            words.append({"start": start, "end": end, "text": text, "speaker": _speaker_for(start, end, spans)})
+            words.append({"start": start, "end": end, "text": text})
     words.sort(key=lambda item: (item["start"], item["end"]))
     if not words:
         return []
 
     groups: list[dict[str, Any]] = []
     current: list[dict[str, Any]] = []
-    current_speaker: str | None = None
 
     def flush() -> None:
-        nonlocal current, current_speaker
+        nonlocal current
         if current:
-            groups.append({"speaker": current_speaker, "words": current})
+            groups.append({"words": current})
         current = []
-        current_speaker = None
 
     for word in words:
-        speaker = word["speaker"]
-        if current and speaker != current_speaker:
-            flush()
-        if not current:
-            current_speaker = speaker
-        elif (
+        if current and (
             word["start"] - current[-1]["end"] >= _PAUSE_SPLIT_SECONDS
             and current[-1]["end"] - current[0]["start"] >= _TARGET_MIN_SECONDS
         ):
             flush()
-            current_speaker = speaker
         current.append(word)
         duration = current[-1]["end"] - current[0]["start"]
         sentence_end = current[-1]["text"].rstrip().endswith((".", "?", "!"))
@@ -195,7 +186,7 @@ def build_cues(asr_result: dict[str, Any], spans: list[SpeakerSpan] | None = Non
     merged: list[dict[str, Any]] = []
     for group in groups:
         group_duration = group["words"][-1]["end"] - group["words"][0]["start"]
-        if merged and group["speaker"] == merged[-1]["speaker"] and group_duration < _TARGET_MIN_SECONDS:
+        if merged and group_duration < _TARGET_MIN_SECONDS:
             combined_duration = group["words"][-1]["end"] - merged[-1]["words"][0]["start"]
             if combined_duration <= _HARD_MAX_SECONDS:
                 merged[-1]["words"].extend(group["words"])
@@ -224,15 +215,6 @@ def render_vtt(cues: list[Cue]) -> str:
     for cue in cues:
         lines.extend([cue.id, f"{_vtt_time(cue.start)} --> {_vtt_time(cue.end)}", cue.text, ""])
     return "\n".join(lines)
-
-
-def _speaker_for(start: float, end: float, spans: list[SpeakerSpan]) -> str | None:
-    overlaps: dict[str, float] = {}
-    for span in spans:
-        overlap = max(0.0, min(end, span.end) - max(start, span.start))
-        if overlap:
-            overlaps[span.speaker_id] = overlaps.get(span.speaker_id, 0.0) + overlap
-    return max(overlaps.items(), key=lambda item: item[1])[0] if overlaps else None
 
 
 def _vtt_time(seconds: float) -> str:
